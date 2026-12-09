@@ -24,6 +24,8 @@
  *      equality. An empty string in `argTypes[i]` means "unknown" and
  *      counts as a match. Mismatches disqualify. A non-empty typed
  *      result wins; otherwise return the arity-filtered candidates.
+ *      Unknown parameter slots may retain candidates whose known slots satisfy
+ *      the active exact/conversion stage; they are not exact-match evidence.
  *   4b. When the exact-type filter from step 4 returns empty AND a
  *       `conversionRankFn` is provided (via `hookCtx`), rank candidates
  *       via pairwise dominance comparison (ISO C++ [over.ics.rank]):
@@ -83,6 +85,13 @@ export interface OverloadNarrowingHookCtx {
   /** Conversion-rank scoring fallback (step 4b). Engages when the
    *  exact-type filter rejects every candidate. */
   readonly conversionRankFn?: ConversionRankFn;
+  /** Reject an empty conversion set when all argument and parameter slots are
+   * known. Used for block-scope declarations that prohibit ADL recovery. */
+  readonly incompatibleConversionsAreFinal?: boolean;
+  /** Per-language argument-type prefixes whose conversion-rank failures
+   *  should suppress genuinely ambiguous multi-overload sets instead of
+   *  falling back to arity-only candidates. */
+  readonly conversionOnlyArgTypePrefixes?: readonly string[];
   /** Constraint filter (step 4c). Drops candidates whose template
    *  guards (SFINAE `enable_if_t`, C++20 `requires`, future Rust
    *  trait bounds, etc.) provably fail at the call site. Three-valued
@@ -167,8 +176,8 @@ export function narrowOverloadCandidates(
       // pairwise dominance: F1 beats F2 only when F1 is not worse for
       // every arg and better for at least one. Non-dominated candidates
       // are returned; multiple survivors are genuinely ambiguous. When
-      // ranking also yields empty, fall through to the arity-filtered
-      // `candidates` set — matches pre-#1606 behavior.
+      // ranking also yields empty, retain the legacy arity fallback unless
+      // the caller requires a definitive conversion verdict with known slots.
       const ranked = rankByConversion(
         candidates,
         argTypes,
@@ -176,6 +185,60 @@ export function narrowOverloadCandidates(
         hookCtx.argumentTypeClasses,
       );
       if (ranked.length > 0) result = ranked;
+      else if (
+        hookCtx.incompatibleConversionsAreFinal === true &&
+        argTypes.every((type) => type !== '') &&
+        candidates.every((candidate) => {
+          const params = candidate.parameterTypes;
+          return (
+            params !== undefined &&
+            argTypes.every((_, index) => {
+              const type = parameterTypeAt(params, index);
+              return type !== undefined && type !== '';
+            })
+          );
+        })
+      ) {
+        result = [];
+      } else if (
+        candidates.length > 1 &&
+        hasConversionOnlyArgType(argTypes, hookCtx.conversionOnlyArgTypePrefixes)
+      ) {
+        result = [];
+      }
+    }
+
+    // Missing parameter slots remain possible, but cannot establish an exact
+    // match and bypass conversion ranking for other viable overloads.
+    const unknownParameterMatches = candidates.filter((candidate) => {
+      const params = candidate.parameterTypes;
+      if (params === undefined || !params.slice(0, argTypes.length).includes('')) return false;
+      for (let i = 0; i < argTypes.length && i < params.length; i++) {
+        if (argTypes[i] === '' || params[i] === '') continue;
+        if (
+          exactTypeSlotMatches(
+            argTypes[i],
+            params[i],
+            hookCtx?.argumentTypeClasses?.[i],
+            candidate.parameterTypeClasses?.[i],
+          )
+        )
+          continue;
+        if (typed.length > 0) return false;
+        const rank = hookCtx?.conversionRankFn?.(
+          argTypes[i],
+          params[i],
+          hookCtx.argumentTypeClasses?.[i],
+          candidate.parameterTypeClasses?.[i],
+        );
+        if (rank === undefined || !Number.isFinite(rank)) return false;
+      }
+      return true;
+    });
+    if (unknownParameterMatches.length > 0 && result.length > 0) {
+      result = candidates.filter(
+        (candidate) => result.includes(candidate) || unknownParameterMatches.includes(candidate),
+      );
     }
   }
 
@@ -220,6 +283,14 @@ export function narrowOverloadCandidates(
   }
 
   return result;
+}
+
+function hasConversionOnlyArgType(
+  argTypes: readonly string[],
+  prefixes: readonly string[] | undefined,
+): boolean {
+  if (prefixes === undefined || prefixes.length === 0) return false;
+  return argTypes.some((type) => prefixes.some((prefix) => type.startsWith(prefix)));
 }
 
 function exactTypeSlotMatches(

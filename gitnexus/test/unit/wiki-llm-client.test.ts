@@ -1,10 +1,21 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { promptTokenBudget } from '../../src/core/wiki/prompt-budget.js';
 
 // Import the function we'll add in the next step
 import {
+  DEFAULT_CONTEXT_WINDOW,
+  DEFAULT_MAX_COMPLETION_TOKENS,
+  LLM_CONTEXT_WINDOW_ENV,
+  LLM_ALLOW_INSECURE_CONNECTION_ENV,
+  LLM_MAX_COMPLETION_TOKENS_ENV,
+  MINIMAX_MODEL_IDS,
+  MINIMAX_OPENAI_BASE_URLS,
+  callLLM,
   isAzureProvider,
   isReasoningModel,
   buildRequestUrl,
+  parseLLMAllowedInsecureHttpHosts,
+  resolveLLMConfig,
   validateLLMBaseUrl,
 } from '../../src/core/wiki/llm-client.js';
 
@@ -54,7 +65,7 @@ describe('isReasoningModel', () => {
   });
 
   it('returns false for minimax', () => {
-    expect(isReasoningModel('minimax/minimax-m2.5')).toBe(false);
+    expect(isReasoningModel(MINIMAX_MODEL_IDS[1])).toBe(false);
   });
 
   it('respects explicit override', () => {
@@ -87,6 +98,192 @@ describe('buildRequestUrl', () => {
   it('does not append api-version when undefined', () => {
     expect(buildRequestUrl('https://myres.openai.azure.com/openai/v1', undefined)).toBe(
       'https://myres.openai.azure.com/openai/v1/chat/completions',
+    );
+  });
+});
+
+describe('resolveLLMConfig provider isolation', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('does not use OpenAI environment credentials for the default MiniMax provider', async () => {
+    vi.stubEnv('OPENAI_API_KEY', 'openai-key');
+    vi.stubEnv('GITNEXUS_API_KEY', 'gitnexus-key');
+    vi.stubEnv('MINIMAX_API_KEY', '');
+
+    const config = await resolveLLMConfig();
+
+    expect(config.provider).toBe('minimax');
+    expect(config.apiKey).toBe('');
+  });
+
+  it('does not reuse saved credentials or API versions after switching providers', async () => {
+    vi.spyOn(await import('../../src/storage/repo-manager.js'), 'loadCLIConfig').mockResolvedValue({
+      provider: 'minimax',
+      apiKey: 'minimax-key',
+      baseUrl: MINIMAX_OPENAI_BASE_URLS.global_en,
+      model: MINIMAX_MODEL_IDS[0],
+      apiVersion: 'minimax-version',
+    });
+
+    const config = await resolveLLMConfig({ provider: 'openai' });
+
+    expect(config.apiKey).toBe('');
+    expect(config.apiVersion).toBeUndefined();
+    expect(config.baseUrl).toBe('https://openrouter.ai/api/v1');
+  });
+});
+
+describe('resolveLLMConfig max completion tokens', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  async function mockSavedConfig(config: Record<string, unknown>) {
+    vi.spyOn(await import('../../src/storage/repo-manager.js'), 'loadCLIConfig').mockResolvedValue(
+      config,
+    );
+  }
+
+  it('keeps 16384 when the flag, env var, and config are unset', async () => {
+    vi.stubEnv(LLM_MAX_COMPLETION_TOKENS_ENV, '');
+    await mockSavedConfig({});
+
+    const config = await resolveLLMConfig();
+
+    expect(config.maxTokens).toBe(DEFAULT_MAX_COMPLETION_TOKENS);
+  });
+
+  it('uses maxCompletionTokens from ~/.gitnexus/config.json', async () => {
+    vi.stubEnv(LLM_MAX_COMPLETION_TOKENS_ENV, '');
+    await mockSavedConfig({ maxCompletionTokens: 131072 });
+
+    const config = await resolveLLMConfig();
+
+    expect(config.maxTokens).toBe(131072);
+  });
+
+  it('lets GITNEXUS_MAX_COMPLETION_TOKENS override the config file', async () => {
+    vi.stubEnv(LLM_MAX_COMPLETION_TOKENS_ENV, '65536');
+    await mockSavedConfig({ maxCompletionTokens: 131072 });
+
+    const config = await resolveLLMConfig();
+
+    expect(config.maxTokens).toBe(65536);
+  });
+
+  it('lets an explicit override beat the env var and the config file', async () => {
+    vi.stubEnv(LLM_MAX_COMPLETION_TOKENS_ENV, 'nope');
+    await mockSavedConfig({ maxCompletionTokens: 1.5 });
+
+    const config = await resolveLLMConfig({ maxTokens: 131072 });
+
+    expect(config.maxTokens).toBe(131072);
+  });
+
+  it('resolves the context window: override > env > config file > default', async () => {
+    vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, '');
+    await mockSavedConfig({});
+    expect((await resolveLLMConfig()).contextWindow).toBe(DEFAULT_CONTEXT_WINDOW);
+
+    await mockSavedConfig({ contextWindow: 32768 });
+    expect((await resolveLLMConfig()).contextWindow).toBe(32768);
+
+    vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, '65536');
+    expect((await resolveLLMConfig()).contextWindow).toBe(65536);
+
+    expect((await resolveLLMConfig({ contextWindow: 131072 })).contextWindow).toBe(131072);
+  });
+
+  it('rejects an invalid context window from the env var or config file', async () => {
+    vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, 'abc');
+    await mockSavedConfig({});
+    await expect(resolveLLMConfig()).rejects.toThrow(
+      `${LLM_CONTEXT_WINDOW_ENV} must be a positive integer`,
+    );
+
+    vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, '');
+    await mockSavedConfig({ contextWindow: 0 });
+    await expect(resolveLLMConfig()).rejects.toThrow('contextWindow in ~/.gitnexus/config.json');
+  });
+
+  it('rejects a context window too small for the completion limit', async () => {
+    vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, '');
+    vi.stubEnv(LLM_MAX_COMPLETION_TOKENS_ENV, '');
+    await mockSavedConfig({});
+    await expect(resolveLLMConfig({ contextWindow: 8192 })).rejects.toThrow(
+      'Context window (8192 tokens) must be at least',
+    );
+
+    vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, '8192');
+    await expect(resolveLLMConfig()).rejects.toThrow('must be at least');
+
+    vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, '');
+    await mockSavedConfig({ contextWindow: 8192 });
+    await expect(resolveLLMConfig()).rejects.toThrow('must be at least');
+
+    // Lowering the completion limit makes the same small window usable.
+    await expect(resolveLLMConfig({ maxTokens: 1024 })).resolves.toMatchObject({
+      contextWindow: 8192,
+      maxTokens: 1024,
+    });
+  });
+
+  it('keeps the default window when only the completion limit is raised', async () => {
+    vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, '');
+    await mockSavedConfig({});
+    // A longer completion takes room from the prompt; it adds no capacity.
+    for (const maxTokens of [16_384, 32_768, 131_072]) {
+      const config = await resolveLLMConfig({ maxTokens });
+      expect(config.contextWindow).toBe(DEFAULT_CONTEXT_WINDOW);
+    }
+    expect(() => promptTokenBudget(DEFAULT_CONTEXT_WINDOW, 131_072)).toThrow(
+      'Raise --context-window',
+    );
+  });
+
+  it('sends the env limit as max_completion_tokens', async () => {
+    vi.stubEnv(LLM_MAX_COMPLETION_TOKENS_ENV, '131072');
+    await mockSavedConfig({});
+    const fetchSpy = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage: {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const config = await resolveLLMConfig({
+      apiKey: 'sk-test',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o',
+      provider: 'openai',
+    });
+    await callLLM('test', config);
+
+    const body = JSON.parse((fetchSpy.mock.calls[0] as [string, RequestInit])[1].body as string);
+    expect(body.max_completion_tokens).toBe(131072);
+  });
+
+  it('rejects a non-integer env value', async () => {
+    vi.stubEnv(LLM_MAX_COMPLETION_TOKENS_ENV, 'nope');
+    await mockSavedConfig({});
+
+    await expect(resolveLLMConfig()).rejects.toThrow(
+      `${LLM_MAX_COMPLETION_TOKENS_ENV} must be a positive integer`,
+    );
+  });
+
+  it('rejects a non-integer config value', async () => {
+    vi.stubEnv(LLM_MAX_COMPLETION_TOKENS_ENV, '');
+    await mockSavedConfig({ maxCompletionTokens: 1.5 });
+
+    await expect(resolveLLMConfig()).rejects.toThrow(
+      'maxCompletionTokens in ~/.gitnexus/config.json must be a positive integer',
     );
   });
 });
@@ -180,33 +377,36 @@ describe('callLLM — auth header', () => {
 describe('callLLM — reasoning model params', () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it('uses max_completion_tokens and strips temperature for reasoning models', async () => {
-    const fetchSpy = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ choices: [{ message: { content: 'answer' } }], usage: {} }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      }),
-    );
-    vi.stubGlobal('fetch', fetchSpy);
+  it.each(['o3-mini', 'gpt-6-luna'])(
+    'uses max_completion_tokens without temperature for %s',
+    async (model) => {
+      const fetchSpy = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ choices: [{ message: { content: 'answer' } }], usage: {} }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      vi.stubGlobal('fetch', fetchSpy);
 
-    const { callLLM } = await import('../../src/core/wiki/llm-client.js');
-    await callLLM('test', {
-      apiKey: 'sk-test',
-      baseUrl: 'https://api.openai.com/v1',
-      model: 'o3-mini',
-      maxTokens: 500,
-      temperature: 0,
-    });
+      const { callLLM } = await import('../../src/core/wiki/llm-client.js');
+      await callLLM('test', {
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model,
+        maxTokens: 500,
+        temperature: 0,
+      });
 
-    const [, init] = fetchSpy.mock.calls[0] as [
-      string,
-      RequestInit & { headers: Record<string, string> },
-    ];
-    const body = JSON.parse(init.body as string);
-    expect(body.max_completion_tokens).toBe(500);
-    expect(body.max_tokens).toBeUndefined();
-    expect(body.temperature).toBeUndefined();
-  });
+      const [, init] = fetchSpy.mock.calls[0] as [
+        string,
+        RequestInit & { headers: Record<string, string> },
+      ];
+      const body = JSON.parse(init.body as string);
+      expect(body.max_completion_tokens).toBe(500);
+      expect(body.max_tokens).toBeUndefined();
+      expect(body.temperature).toBeUndefined();
+    },
+  );
 
   it('uses max_completion_tokens and temperature for non-reasoning models', async () => {
     const fetchSpy = vi.fn().mockResolvedValue(
@@ -234,6 +434,113 @@ describe('callLLM — reasoning model params', () => {
     expect(body.max_completion_tokens).toBe(500);
     expect(body.max_tokens).toBeUndefined();
     expect(body.temperature).toBe(0.5);
+  });
+});
+
+describe('callLLM — MiniMax request params', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const createFetchSpy = () =>
+    vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ choices: [{ message: { content: 'answer' } }], usage: {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+  it('uses the China endpoint with adaptive thinking by default', async () => {
+    const fetchSpy = createFetchSpy();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const { callLLM } = await import('../../src/core/wiki/llm-client.js');
+    await callLLM('test', {
+      apiKey: 'minimax-test-key',
+      baseUrl: MINIMAX_OPENAI_BASE_URLS.cn_zh,
+      model: MINIMAX_MODEL_IDS[0],
+      maxTokens: 500,
+      temperature: 0.5,
+      provider: 'minimax',
+    });
+
+    const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(init.body as string);
+    expect(url).toBe(`${MINIMAX_OPENAI_BASE_URLS.cn_zh}/chat/completions`);
+    expect(body.thinking).toEqual({ type: 'adaptive' });
+    expect(body.reasoning_split).toBe(true);
+    expect(body.temperature).toBeUndefined();
+  });
+
+  it('supports disabled thinking', async () => {
+    const fetchSpy = createFetchSpy();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const { callLLM } = await import('../../src/core/wiki/llm-client.js');
+    await callLLM('test', {
+      apiKey: 'minimax-test-key',
+      baseUrl: MINIMAX_OPENAI_BASE_URLS.global_en,
+      model: MINIMAX_MODEL_IDS[0],
+      maxTokens: 500,
+      temperature: 0.5,
+      provider: 'minimax',
+      isReasoningModel: false,
+    });
+
+    const [, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(init.body as string);
+    expect(body.thinking).toEqual({ type: 'disabled' });
+    expect(body.temperature).toBe(0.5);
+  });
+
+  it('leaves always-on thinking implicit', async () => {
+    const fetchSpy = createFetchSpy();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const { callLLM } = await import('../../src/core/wiki/llm-client.js');
+    await callLLM('test', {
+      apiKey: 'minimax-test-key',
+      baseUrl: MINIMAX_OPENAI_BASE_URLS.global_en,
+      model: MINIMAX_MODEL_IDS[1],
+      maxTokens: 500,
+      temperature: 0.5,
+      provider: 'minimax',
+      isReasoningModel: false,
+    });
+
+    const [, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(init.body as string);
+    expect(body.thinking).toBeUndefined();
+    expect(body.reasoning_split).toBe(true);
+    expect(body.temperature).toBeUndefined();
+  });
+
+  it('preserves image and video content parts', async () => {
+    const fetchSpy = createFetchSpy();
+    vi.stubGlobal('fetch', fetchSpy);
+    const prompt = [
+      { type: 'text' as const, text: 'Compare these inputs.' },
+      {
+        type: 'image_url' as const,
+        image_url: { url: 'https://example.com/image.png', detail: 'high' as const },
+      },
+      {
+        type: 'video_url' as const,
+        video_url: { url: 'https://example.com/video.mp4', fps: 1 },
+      },
+    ];
+
+    const { callLLM } = await import('../../src/core/wiki/llm-client.js');
+    await callLLM(prompt, {
+      apiKey: 'minimax-test-key',
+      baseUrl: MINIMAX_OPENAI_BASE_URLS.global_en,
+      model: MINIMAX_MODEL_IDS[0],
+      maxTokens: 500,
+      temperature: 0.5,
+      provider: 'minimax',
+    });
+
+    const [, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(init.body as string);
+    expect(body.messages).toEqual([{ role: 'user', content: prompt }]);
   });
 });
 
@@ -470,6 +777,10 @@ describe('readSSEStream — content_filter handling', () => {
 });
 
 describe('validateLLMBaseUrl', () => {
+  afterEach(() => {
+    delete process.env[LLM_ALLOW_INSECURE_CONNECTION_ENV];
+  });
+
   it('allows https:// for any public host', () => {
     expect(() => validateLLMBaseUrl('https://api.openai.com/v1')).not.toThrow();
     expect(() => validateLLMBaseUrl('https://openrouter.ai/api/v1')).not.toThrow();
@@ -496,6 +807,46 @@ describe('validateLLMBaseUrl', () => {
     expect(() => validateLLMBaseUrl('http://169.254.169.254/latest/meta-data')).toThrow(
       'Insecure http://',
     );
+  });
+
+  it('allows explicit http:// hosts only when exactly allowlisted', () => {
+    expect(() =>
+      validateLLMBaseUrl('http://llama-box.local:8080/v1', ['llama-box.local']),
+    ).not.toThrow();
+    expect(() =>
+      validateLLMBaseUrl('http://LLAMA-BOX.local:8080/v1', [' llama-box.LOCAL ']),
+    ).not.toThrow();
+    expect(() => validateLLMBaseUrl('http://llama-box.local.evil/v1', ['llama-box.local'])).toThrow(
+      'Insecure http://',
+    );
+    expect(() => validateLLMBaseUrl('http://192.168.1.23:8080/v1', ['192.168.1.23'])).not.toThrow();
+  });
+
+  it('parses and validates comma-separated insecure HTTP host allowlists', () => {
+    expect(
+      parseLLMAllowedInsecureHttpHosts(' llama-box.local,192.168.1.23,llama-box.local '),
+    ).toEqual(['llama-box.local', '192.168.1.23']);
+    expect(parseLLMAllowedInsecureHttpHosts('[fe80::1]')).toEqual(['fe80::1']);
+    expect(() => parseLLMAllowedInsecureHttpHosts('http://llama-box.local')).toThrow(
+      'exact hostnames or IP addresses',
+    );
+    expect(() => parseLLMAllowedInsecureHttpHosts('llama-box.local/path')).toThrow(
+      'exact hostnames or IP addresses',
+    );
+    expect(() => parseLLMAllowedInsecureHttpHosts('llama-box.local:8080')).toThrow(
+      'exact hostnames or IP addresses',
+    );
+    expect(() => parseLLMAllowedInsecureHttpHosts('[fe80::1]:8080')).toThrow(
+      'exact hostnames or IP addresses',
+    );
+  });
+
+  it('resolveLLMConfig reads insecure HTTP hosts from env when no override is passed', async () => {
+    process.env[LLM_ALLOW_INSECURE_CONNECTION_ENV] = 'llama-box.local,192.168.1.23';
+
+    const config = await resolveLLMConfig();
+
+    expect(config.allowedInsecureHttpHosts).toEqual(['llama-box.local', '192.168.1.23']);
   });
 
   it('rejects http:// hostname-spoofing attempts', () => {
@@ -551,5 +902,38 @@ describe('validateLLMBaseUrl', () => {
         temperature: 0,
       }),
     ).rejects.toThrow('must use http:// or https://');
+  });
+});
+
+describe('callLLM context-length errors', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('tells the user how to set the context window on a context-length 400', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: {
+              message:
+                "The input (370035 tokens) is longer than the model's context length (131072 tokens).",
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    );
+
+    await expect(
+      callLLM('test', {
+        apiKey: 'k',
+        baseUrl: 'https://api.example.com/v1',
+        model: 'm',
+        maxTokens: 100,
+        temperature: 0,
+      }),
+    ).rejects.toThrow(/--context-window <tokens>/);
   });
 });

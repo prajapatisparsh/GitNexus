@@ -43,7 +43,15 @@
  */
 
 import Parser from 'tree-sitter';
-import Swift from 'tree-sitter-swift';
+import { SupportedLanguages } from 'gitnexus-shared';
+// `tree-sitter-swift` is an optional/vendored grammar that may be absent on a
+// default install. It is loaded lazily + guarded via parser-loader rather than
+// statically imported: this module is pulled onto the main thread eagerly by
+// the scope-resolution registry and the language-provider index, so a top-level
+// `import Swift from 'tree-sitter-swift'` would throw ERR_MODULE_NOT_FOUND at
+// module-load and crash `analyze` even for repos with no Swift files (#2091,
+// #2093). The grammar is only ever needed inside the lazy getters below.
+import { getLanguageGrammar } from '../../../tree-sitter/parser-loader.js';
 
 const SWIFT_SCOPE_QUERY = `
 ;; ── Scopes ──────────────────────────────────────────────────────────
@@ -98,6 +106,31 @@ const SWIFT_SCOPE_QUERY = `
     bound_identifier: (simple_identifier) @type-binding.name)
   (type_annotation
     (user_type (type_identifier) @type-binding.type))) @type-binding.annotation
+
+;; Array sugar: \`var users: [User]\` / \`var pending: [User]?\`. The whole
+;; written type is captured so the index step reads its element (SWIFT-05).
+(property_declaration
+  name: (pattern
+    bound_identifier: (simple_identifier) @type-binding.name)
+  (type_annotation
+    [(array_type) (optional_type (array_type))] @type-binding.type)) @type-binding.annotation
+
+;; Optional property annotations: \`var owner: Owner?\` (#2807). The pattern
+;; above requires the \`user_type\` to be a DIRECT child of the annotation;
+;; an optional inserts an \`optional_type\` level between them, so an optional
+;; field was never typed at all and \`self.owner!.method()\` could not resolve
+;; its receiver. Declaring a field optional and assigning it later is the
+;; idiomatic Swift way to express a field that has no value at init time, so
+;; this is the common shape, not an edge case.
+;;
+;; The INNER \`type_identifier\` is captured, so the binding is \`Owner\` with no
+;; reliance on \`stripOptional\` reducing a \`Owner?\` spelling.
+(property_declaration
+  name: (pattern
+    bound_identifier: (simple_identifier) @type-binding.name)
+  (type_annotation
+    (optional_type
+      (user_type (type_identifier) @type-binding.type)))) @type-binding.annotation
 
 ;; ── Type bindings — stored / local-var constructor inference:
 ;; \`let p = Product(...)\` (constructor) and \`let u = getUser()\`
@@ -163,6 +196,40 @@ const SWIFT_SCOPE_QUERY = `
 (call_expression
   (simple_identifier) @reference.name) @reference.call.free
 
+;; The grammar attaches the final call suffix of \`left() + right(args)\`
+;; to the additive expression. Swift applies that suffix to the RHS name.
+;; Parenthesized callable expressions have a separate node and do not match.
+(call_expression
+  (additive_expression
+    rhs: (simple_identifier) @reference.name)
+  (call_suffix)) @reference.additive-call
+
+;; Exact identity for \`let lhs = callee()\`. The call-expression anchor is
+;; byte-identical to @reference.call.free / member for downstream position join.
+(property_declaration
+  name: (pattern
+    bound_identifier: (simple_identifier) @call-result-assignment.lhs)
+  value: (call_expression) @call-result-assignment.call)
+
+(property_declaration
+  name: (pattern
+    bound_identifier: (simple_identifier) @call-result-assignment.lhs)
+  value: (await_expression
+    (call_expression) @call-result-assignment.call))
+
+(property_declaration
+  name: (pattern
+    bound_identifier: (simple_identifier) @call-result-assignment.lhs)
+  value: (try_expression
+    (call_expression) @call-result-assignment.call))
+
+(property_declaration
+  name: (pattern
+    bound_identifier: (simple_identifier) @call-result-assignment.lhs)
+  value: (try_expression
+    (await_expression
+      (call_expression) @call-result-assignment.call)))
+
 ;; ── References — member / method calls: \`obj.method(...)\` ───────────
 ;; navigation_expression carries the receiver (target:) and the member
 ;; (suffix > navigation_suffix > simple_identifier). \`self\` is a
@@ -186,14 +253,19 @@ let _query: Parser.Query | null = null;
 export function getSwiftParser(): Parser {
   if (_parser === null) {
     _parser = new Parser();
-    _parser.setLanguage(Swift as Parameters<Parser['setLanguage']>[0]);
+    _parser.setLanguage(
+      getLanguageGrammar(SupportedLanguages.Swift) as Parameters<Parser['setLanguage']>[0],
+    );
   }
   return _parser;
 }
 
 export function getSwiftScopeQuery(): Parser.Query {
   if (_query === null) {
-    _query = new Parser.Query(Swift as Parameters<Parser['setLanguage']>[0], SWIFT_SCOPE_QUERY);
+    _query = new Parser.Query(
+      getLanguageGrammar(SupportedLanguages.Swift) as Parameters<Parser['setLanguage']>[0],
+      SWIFT_SCOPE_QUERY,
+    );
   }
   return _query;
 }

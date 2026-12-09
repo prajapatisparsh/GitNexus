@@ -6,24 +6,43 @@
  * NOTE: Swift is installed as an optional dependency. These tests skip gracefully
  * if a consumer installs without optional dependencies.
  */
-import { describe, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'path';
 import {
   FIXTURES,
-  createResolverParityIt,
   getRelationships,
   getNodesByLabel,
   getNodesByLabelFull,
   edgeSet,
   runPipelineFromRepo,
+  writeFixtureRepo,
   type PipelineResult,
 } from './helpers.js';
 import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
-
-const it = createResolverParityIt('swift');
+import { MODULE_MEMBERSHIP_REASON } from '../../../src/core/graph/edge-reasons.js';
+import { swiftScopeResolver } from '../../../src/core/ingestion/languages/swift/scope-resolver.js';
+import { loadSwiftWorkspaceConfig } from '../../../src/core/ingestion/languages/swift/workspace-config.js';
+import { runScopeResolution } from '../../../src/core/ingestion/scope-resolution/pipeline/run.js';
+import { createKnowledgeGraph } from '../../../src/core/graph/graph.js';
+import { createSemanticModel } from '../../../src/core/ingestion/model/semantic-model.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 
 const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
+
+/**
+ * Module nodes a file is a member of. Same-module visibility is one
+ * File -> Module membership edge per file (#3355), so two files see each
+ * other exactly when they share a hub.
+ */
+function moduleHubsOf(result: PipelineResult, filePath: string): string[] {
+  return getRelationships(result, 'IMPORTS')
+    .filter((c) => c.rel.reason === MODULE_MEMBERSHIP_REASON && c.sourceFilePath === filePath)
+    .map((c) => c.rel.targetId)
+    .sort();
+}
 
 describe.skipIf(!swiftAvailable)('Swift constructor-inferred type resolution', () => {
   let result: PipelineResult;
@@ -265,14 +284,9 @@ describe.skipIf(!swiftAvailable)('Swift implicit imports (cross-file visibility)
     expect(memberCall).toBeDefined();
   });
 
-  it('creates IMPORTS edges between files in the same module', () => {
-    const imports = getRelationships(result, 'IMPORTS');
-    const crossFileImport = imports.find(
-      (c) =>
-        (c.sourceFilePath === 'App.swift' && c.targetFilePath === 'Models.swift') ||
-        (c.sourceFilePath === 'Models.swift' && c.targetFilePath === 'App.swift'),
-    );
-    expect(crossFileImport).toBeDefined();
+  it('makes files in the same module members of one Module hub', () => {
+    expect(moduleHubsOf(result, 'App.swift')).toHaveLength(1);
+    expect(moduleHubsOf(result, 'App.swift')).toEqual(moduleHubsOf(result, 'Models.swift'));
   });
 });
 
@@ -305,6 +319,141 @@ describe.skipIf(!swiftAvailable)('Swift extension deduplication', () => {
       (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath === 'Product.swift',
     );
     expect(saveCall).toBeDefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Protocol-extension implicit self (issue #3273): a conforming type may call
+// default implementation methods without an explicit receiver. Resolution
+// must traverse the protocol's extension surface instead of falling back to
+// unrelated same-named private methods elsewhere in the module.
+// ---------------------------------------------------------------------------
+
+describe.skipIf(!swiftAvailable)('Swift protocol-extension implicit self (#3273)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'swift-protocol-extension-implicit-self'),
+      () => {},
+    );
+  }, 60000);
+
+  it('resolves unqualified helper calls to the protocol extension', () => {
+    const calls = getRelationships(result, 'CALLS').filter((c) => c.source === 'run');
+    for (const target of ['makeStore', 'makeValue', 'insertItem']) {
+      const call = calls.find((c) => c.target === target);
+      expect(call?.targetFilePath).toBe('Support.swift');
+    }
+  });
+
+  it('keeps unrelated private same-name methods unreachable', () => {
+    const calls = getRelationships(result, 'CALLS').filter((c) => c.source === 'run');
+    expect(calls.some((c) => c.targetFilePath === 'AUnrelated.swift')).toBe(false);
+  });
+
+  it('preserves the downstream call through the extension helper return type', () => {
+    const calls = getRelationships(result, 'CALLS');
+    const execute = calls.find((c) => c.source === 'run' && c.target === 'execute');
+    expect(execute?.targetFilePath).toBe('Support.swift');
+    expect(
+      result.resolutionOutcomes.some(
+        (outcome) =>
+          outcome.kind === 'suppressed' &&
+          outcome.reason === 'receiver-unresolved' &&
+          outcome.filePath === 'Scenario.swift' &&
+          outcome.name === 'execute',
+      ),
+    ).toBe(false);
+  });
+});
+
+describe.skipIf(!swiftAvailable)('Swift injected closure property call (#3425)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'swift-injected-closure-call'),
+      () => {},
+    );
+  }, 60000);
+
+  it('does not resolve an injected closure call to an unrelated method', () => {
+    expect(
+      getNodesByLabelFull(result, 'Property').some(
+        (node) => node.name === 'clock' && node.properties.filePath === 'Caller.swift',
+      ),
+    ).toBe(true);
+    expect(
+      getNodesByLabelFull(result, 'Function').some(
+        (node) => node.name === 'clock' && node.properties.filePath === 'Helpers.swift',
+      ),
+    ).toBe(true);
+    const calls = getRelationships(result, 'CALLS').filter((c) => c.source === 'refreshValue');
+    expect(calls.filter((c) => c.target === 'clock')).toEqual([]);
+  });
+
+  it('does not resolve an inherited closure property call to the unrelated method', () => {
+    const extendsEdges = getRelationships(result, 'EXTENDS');
+    expect(
+      extendsEdges.some(
+        (edge) => edge.source === 'DerivedService' && edge.target === 'BaseService',
+      ),
+    ).toBe(true);
+    const calls = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'refreshInheritedValue',
+    );
+    expect(calls.filter((c) => c.target === 'clock')).toEqual([]);
+  });
+
+  it('keeps inherited closure calls in extensions unlinked', () => {
+    expect(
+      getNodesByLabelFull(result, 'Function').some(
+        (node) =>
+          node.name === 'refreshInheritedFromExtension' &&
+          node.properties.filePath === 'Helpers.swift',
+      ),
+    ).toBe(true);
+    const calls = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'refreshInheritedFromExtension',
+    );
+    expect(calls.filter((c) => c.target === 'clock')).toEqual([]);
+  });
+
+  it('keeps same-type closure calls in extensions unlinked', () => {
+    const calls = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'refreshOwnFromExtension',
+    );
+    expect(calls.filter((c) => c.target === 'clock')).toEqual([]);
+  });
+
+  it('still resolves the concrete-type extension call', () => {
+    const calls = getRelationships(result, 'CALLS').filter((c) => c.source === 'runScenario');
+    expect(calls.map((c) => c.rel.targetId)).toEqual([
+      'Function:Helpers.swift:Example.makeValue#1',
+    ]);
+  });
+
+  it('keeps a nested function that shadows the stored closure', () => {
+    const calls = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'refreshWithLocalClock',
+    );
+    expect(calls.filter((c) => c.target === 'clock')).toHaveLength(1);
+    expect(calls.find((c) => c.target === 'clock')?.targetFilePath).toBe('Caller.swift');
+  });
+
+  it('keeps a labeled method selected alongside a same-name property', () => {
+    const calls = getRelationships(result, 'CALLS').filter((c) => c.source === 'refreshLabeled');
+    expect(calls.map((c) => c.target)).toContain('first');
+    expect(calls.find((c) => c.target === 'first')?.targetFilePath).toBe('Caller.swift');
+  });
+
+  it('keeps a derived method despite an inaccessible ancestor property', () => {
+    const calls = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'refreshPrivateAncestor',
+    );
+    expect(calls.map((c) => c.target)).toContain('clock');
+    expect(calls.find((c) => c.target === 'clock')?.targetFilePath).toBe('Helpers.swift');
   });
 });
 
@@ -464,11 +613,11 @@ describe.skipIf(!swiftAvailable)('Swift await / try expression unwrapping', () =
 // type from the iterable's declared type annotation (e.g., [User] → User).
 //
 // KNOWN GAP: The type-env correctly stores declarationTypeNodes for Swift
-// array types ([User]), but the call-processor's re-parse path doesn't
-// propagate the for-loop binding to receiver resolution. The type-env
-// infrastructure (extractForLoopBinding, extractSwiftElementTypeFromTypeNode,
+// array types ([User]), but the scope-resolution call path doesn't propagate
+// the for-loop binding to receiver resolution. The type-env infrastructure
+// (extractForLoopBinding, extractSwiftElementTypeFromTypeNode,
 // declarationTypeNodes population for type_annotation) is in place — the
-// integration gap is in how processCalls rebuilds TypeEnv for call resolution.
+// integration gap is in how the TypeEnv is rebuilt for call resolution.
 // Fixture: swift-for-loop-inference/ (ready for when this is wired up).
 // ---------------------------------------------------------------------------
 
@@ -870,7 +1019,7 @@ describe.skipIf(!swiftAvailable)('Swift overloaded method disambiguation', () =>
 });
 
 // ---------------------------------------------------------------------------
-// SM-9/SM-10: lookupMethodByOwnerWithMRO + D0 fast path — Swift first-wins
+// SM-9/SM-10: inherited method resolution — Swift first-wins inheritance walk
 // ---------------------------------------------------------------------------
 
 describe.skipIf(!swiftAvailable)(
@@ -942,20 +1091,11 @@ describe.skipIf(!swiftAvailable)('Swift SPM multi-directory target grouping', ()
     expect(memberCall!.targetFilePath).toBe('Sources/Alpha/Core/User.swift');
   });
 
-  it('emits cross-directory IMPORTS edges within the Alpha target (Entry <-> Core)', () => {
-    const imports = getRelationships(result, 'IMPORTS');
-    const entryToCore = imports.find(
-      (c) =>
-        c.sourceFilePath === 'Sources/Alpha/Entry/App.swift' &&
-        c.targetFilePath === 'Sources/Alpha/Core/User.swift',
-    );
-    const coreToEntry = imports.find(
-      (c) =>
-        c.sourceFilePath === 'Sources/Alpha/Core/User.swift' &&
-        c.targetFilePath === 'Sources/Alpha/Entry/App.swift',
-    );
-    expect(entryToCore).toBeDefined();
-    expect(coreToEntry).toBeDefined();
+  it('puts both directories of the Alpha target in one module (Entry <-> Core)', () => {
+    const entry = moduleHubsOf(result, 'Sources/Alpha/Entry/App.swift');
+    expect(entry).toHaveLength(1);
+    expect(entry).toEqual(moduleHubsOf(result, 'Sources/Alpha/Core/User.swift'));
+    expect(entry).not.toEqual(moduleHubsOf(result, 'Sources/Beta/Core/User.swift'));
   });
 
   it('does NOT emit IMPORTS across distinct targets (no Alpha <-> Beta)', () => {
@@ -1011,17 +1151,174 @@ describe.skipIf(!swiftAvailable)(
       expect(memberCall!.targetFilePath).toBe('Models/User.swift');
     });
 
-    it('emits cross-folder IMPORTS edges between Models and Services', () => {
-      const imports = getRelationships(result, 'IMPORTS');
-      const crossFolder = imports.find(
-        (c) =>
-          (c.sourceFilePath === 'Services/App.swift' && c.targetFilePath === 'Models/User.swift') ||
-          (c.sourceFilePath === 'Models/User.swift' && c.targetFilePath === 'Services/App.swift'),
+    it('puts Models and Services in one __default__ module', () => {
+      expect(moduleHubsOf(result, 'Services/App.swift')).toHaveLength(1);
+      expect(moduleHubsOf(result, 'Services/App.swift')).toEqual(
+        moduleHubsOf(result, 'Models/User.swift'),
       );
-      expect(crossFolder).toBeDefined();
     });
   },
 );
+
+// ---------------------------------------------------------------------------
+// #3355 — Nested SwiftPM packages with no root manifest. Each package's
+// targets are their own module: files see same-target siblings only, and two
+// packages declaring a target named `Net` stay two modules.
+// ---------------------------------------------------------------------------
+
+describe.skipIf(!swiftAvailable)('Swift nested packages (no root Package.swift)', () => {
+  let result: PipelineResult;
+  const login = 'Features/Login/Sources/Login';
+  const otherNet = 'Features/Other/Sources/Net';
+  const coreNet = 'Core/Net/Sources/Net';
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'swift-nested-packages'), () => {});
+  }, 60000);
+
+  it('puts files of the same target in one module', () => {
+    expect(moduleHubsOf(result, `${coreNet}/Session.swift`)).toHaveLength(1);
+    expect(moduleHubsOf(result, `${coreNet}/Session.swift`)).toEqual(
+      moduleHubsOf(result, `${coreNet}/Client.swift`),
+    );
+    expect(moduleHubsOf(result, `${login}/LoginFlow.swift`)).toHaveLength(1);
+    expect(moduleHubsOf(result, `${login}/LoginFlow.swift`)).toEqual(
+      moduleHubsOf(result, `${login}/Config.swift`),
+    );
+  });
+
+  it('keeps every package in its own module, including same-named targets', () => {
+    const hubs = [
+      `${coreNet}/Client.swift`,
+      `${otherNet}/Config.swift`,
+      `${login}/Config.swift`,
+    ].map((file) => moduleHubsOf(result, file));
+    expect(hubs.every((h) => h.length === 1)).toBe(true);
+    expect(new Set(hubs.map((h) => h[0])).size).toBe(3);
+  });
+
+  it('keeps package manifests and files outside every target out of any module', () => {
+    for (const file of [
+      'Core/Net/Package.swift',
+      'Features/Login/Package.swift',
+      'Docs/Net/Snippet.swift',
+    ]) {
+      expect(moduleHubsOf(result, file)).toEqual([]);
+    }
+  });
+
+  it('resolves `import Net` by module name, not by a folder that happens to be named Net', async () => {
+    const fixtureRoot = path.join(FIXTURES, 'swift-nested-packages');
+    const allFilePaths = new Set(
+      (fs.readdirSync(fixtureRoot, { recursive: true }) as string[])
+        .map((file) => file.split(path.sep).join('/'))
+        .filter((file) => file.endsWith('.swift')),
+    );
+    const resolved = swiftScopeResolver.resolveImportTarget(
+      'Net',
+      `${login}/Connect.swift`,
+      allFilePaths,
+      await loadSwiftWorkspaceConfig(fixtureRoot),
+      { parsedFiles: [] },
+    );
+    expect([resolved ?? []].flat().sort(compareCodeUnits)).toEqual([
+      `${coreNet}/Client.swift`,
+      `${coreNet}/Session.swift`,
+      `${otherNet}/Config.swift`,
+      `${otherNet}/Use.swift`,
+    ]);
+  });
+
+  it('keeps both Net modules in the finalized import of Connect.swift', async () => {
+    const fixtureRoot = path.join(FIXTURES, 'swift-nested-packages');
+    const files = (fs.readdirSync(fixtureRoot, { recursive: true }) as string[])
+      .map((file) => file.split(path.sep).join('/'))
+      .filter((file) => file.endsWith('.swift'))
+      .map((file) => ({
+        path: file,
+        content: fs.readFileSync(path.join(fixtureRoot, file), 'utf8'),
+      }));
+    let reached: string[] = [];
+    runScopeResolution(
+      {
+        graph: createKnowledgeGraph(),
+        files,
+        model: createSemanticModel(),
+        resolutionConfig: await loadSwiftWorkspaceConfig(fixtureRoot),
+        onResolved: (resolved) => {
+          const connect = resolved.parsedFiles.find(
+            (parsed) => parsed.filePath === `${login}/Connect.swift`,
+          )!;
+          resolved.indexes.imports.forEachTarget(connect.moduleScope, (target) =>
+            reached.push(target),
+          );
+        },
+      },
+      swiftScopeResolver,
+    );
+    reached = [...new Set(reached)].sort(compareCodeUnits);
+    expect(reached).toEqual([
+      `${coreNet}/Client.swift`,
+      `${coreNet}/Session.swift`,
+      `${otherNet}/Config.swift`,
+      `${otherNet}/Use.swift`,
+    ]);
+  });
+
+  it('persists `import Net` only to the files Connect.swift reaches', () => {
+    // The finalized import keeps both Net modules (above); the persisted edge
+    // narrows to the file declaring `Client`. The folder named Net stays out.
+    const imported = getRelationships(result, 'IMPORTS')
+      .filter((c) => c.sourceFilePath === `${login}/Connect.swift` && c.targetLabel === 'File')
+      .map((c) => c.targetFilePath)
+      .sort(compareCodeUnits);
+    expect(imported).toEqual([`${coreNet}/Client.swift`]);
+    expect(imported).not.toContain('Docs/Net/Snippet.swift');
+  });
+
+  it("resolves Config() to the caller's own package", () => {
+    const ctorCalls = getRelationships(result, 'CALLS').filter(
+      (c) => c.target === 'Config' && c.targetLabel === 'Class',
+    );
+    expect(ctorCalls.map((c) => `${c.sourceFilePath}->${c.targetFilePath}`).sort()).toEqual([
+      `${login}/LoginFlow.swift->${login}/Config.swift`,
+      `${otherNet}/Use.swift->${otherNet}/Config.swift`,
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #3355 — Xcode native targets from project.pbxproj. The app and its widget
+// extension are separate modules that each declare a `Config` class.
+// ---------------------------------------------------------------------------
+
+describe.skipIf(!swiftAvailable)('Swift Xcode targets (project.pbxproj)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'swift-xcode-targets'), () => {});
+  }, 60000);
+
+  it('makes each Xcode target its own module', () => {
+    const app = moduleHubsOf(result, 'App/AppMain.swift');
+    const widget = moduleHubsOf(result, 'Widget/WidgetMain.swift');
+    expect(app).toHaveLength(1);
+    expect(widget).toHaveLength(1);
+    expect(app).toEqual(moduleHubsOf(result, 'App/Config.swift'));
+    expect(widget).toEqual(moduleHubsOf(result, 'Widget/Config.swift'));
+    expect(app).not.toEqual(widget);
+  });
+
+  it("resolves Config() to the caller's own target", () => {
+    const ctorCalls = getRelationships(result, 'CALLS').filter(
+      (c) => c.target === 'Config' && c.targetLabel === 'Class',
+    );
+    expect(ctorCalls.map((c) => `${c.sourceFilePath}->${c.targetFilePath}`).sort()).toEqual([
+      'App/AppMain.swift->App/Config.swift',
+      'Widget/WidgetMain.swift->Widget/Config.swift',
+    ]);
+  });
+});
 
 // ---------------------------------------------------------------------------
 // U4 — BUG1: member-write read/write classification (issue #1948). A Swift
@@ -1031,10 +1328,9 @@ describe.skipIf(!swiftAvailable)(
 // WRITE edge emitted. The fix re-tags the write-LHS navigation to
 // `@reference.write.member`, so a `write` ACCESSES edge emits (for BOTH a
 // `self.field = x` receiver-bound write AND a non-self `obj.field = x`) and no
-// spurious read appears at the LHS. The genuine standalone field READs
-// (`let y = obj.field`) are a registry-primary-only correctness win — the
-// legacy DAG emits read ACCESSES only for field-access CHAINS feeding a call,
-// not standalone reads — so the read-control assertion is skip-gated.
+// spurious read appears at the LHS. Genuine standalone field READs
+// (`let y = obj.field`) — not just field-access CHAINS feeding a call — emit a
+// read ACCESSES.
 // ---------------------------------------------------------------------------
 
 describe.skipIf(!swiftAvailable)('Swift member-write ACCESSES (read/write classification)', () => {
@@ -1083,12 +1379,9 @@ describe.skipIf(!swiftAvailable)('Swift member-write ACCESSES (read/write classi
     expect(spuriousRead).toBeUndefined();
   });
 
-  // legacy_skip: registry-primary-only. The legacy DAG emits a read ACCESSES
-  // only for a field-access CHAIN feeding a call (e.g. `user.address.save()`);
-  // a STANDALONE field read (`let current = self.balance`, `let who = acct.owner`)
-  // produces no read ACCESSES under legacy. The scope-resolver emits it via the
-  // reference-site `read` kind. Registered in helpers.ts; backporting the read
-  // edge to legacy is out of scope per the migration policy.
+  // A STANDALONE field read (`let current = self.balance`, `let who = acct.owner`)
+  // — not just a field-access CHAIN feeding a call (e.g. `user.address.save()`) —
+  // emits a read ACCESSES via the reference-site `read` kind.
   it('still emits a read ACCESSES for a genuine standalone field read (not the write LHS)', () => {
     const accesses = getRelationships(result, 'ACCESSES');
     // readBalance: `let current = self.balance` (self read).
@@ -1121,10 +1414,6 @@ describe.skipIf(!swiftAvailable)('Swift member-write ACCESSES (read/write classi
 // the weaker lexical name fallback (`reason === 'scope-resolution: read'`).
 // Pre-fix, the `class func` read carried the instance-binding provenance like
 // `instanceCaller`; post-fix it matches `staticCaller`.
-//
-// legacy_skip: registry-primary-only — the legacy DAG cannot resolve these
-// self-property reads at all (it emits no ACCESSES for this fixture), so the
-// provenance-parity assertion is a scope-resolver-only correctness check.
 // ---------------------------------------------------------------------------
 
 describe.skipIf(!swiftAvailable)('Swift class func receiver (no instance self-binding)', () => {
@@ -1168,11 +1457,8 @@ describe.skipIf(!swiftAvailable)('Swift class func receiver (no instance self-bi
 // Observable signal: `b.shared()` where B.shared collides with Decoy.shared, so
 // it resolves to B.shared ONLY via the second clause binding — a unique-name
 // global fallback is ambiguous. The first clause `a.m()` (unique name) resolves
-// in both legs; the second clause `b.shared()` is registry-primary-only.
-//
-// legacy_skip: registry-primary-only — legacy cannot infer the second clause's
-// type binding and the ambiguous `shared` defeats its name fallback, so
-// `b.shared()` stays unresolved under legacy.
+// directly; the second clause `b.shared()` resolves only via its type binding,
+// since the ambiguous `shared` defeats the name fallback.
 // ---------------------------------------------------------------------------
 
 describe.skipIf(!swiftAvailable)('Swift multi-clause if-let / guard-let binding', () => {
@@ -1232,11 +1518,9 @@ describe.skipIf(!swiftAvailable)('Swift multi-clause if-let / guard-let binding'
 // Extension.swift) with a colliding Decoy.base so resolution depends purely on
 // `self == Bar`.
 //
-// The HAS_METHOD hoisting assertion passes BOTH legs (not skipped). The
-// `self.base() -> Bar.base` resolution is registry-primary-only (the legacy
-// DAG leaves the cross-file extension self-call unresolved), so that exact
-// test is registered in the `swift` skip-set in helpers.ts (verified
-// empirically under REGISTRY_PRIMARY_SWIFT=0).
+// The HAS_METHOD hoisting assertion and the `self.base() -> Bar.base`
+// resolution both run on the scope-resolution path, which resolves the
+// cross-file extension self-call via `self == Bar`.
 // ---------------------------------------------------------------------------
 
 describe.skipIf(!swiftAvailable)('Swift nested-type extension (extension Foo.Bar)', () => {
@@ -1263,6 +1547,354 @@ describe.skipIf(!swiftAvailable)('Swift nested-type extension (extension Foo.Bar
     const calls = getRelationships(result, 'CALLS');
     const baseCall = calls.find((c) => c.target === 'base' && c.source === 'added');
     expect(baseCall).toBeDefined();
-    expect(baseCall!.rel.targetId).toBe('Function:Types.swift:Bar.base#0');
+    expect(baseCall!.rel.targetId).toBe('Function:Types.swift:Foo.Bar.base#0');
   });
 });
+
+// ---------------------------------------------------------------------------
+// A bare constructor inside an extension must prefer a nested type owned by
+// the extended type over an unrelated top-level type with the same short name.
+// ---------------------------------------------------------------------------
+
+describe.skipIf(!swiftAvailable)(
+  'Swift nested constructor lookup in a public qualified extension (#3262)',
+  () => {
+    let result: PipelineResult;
+
+    beforeAll(async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'swift-nested-constructor-extension'),
+        () => {},
+      );
+    }, 60000);
+
+    it('resolves Entry(id:text:) to Outer.Container.Entry and not the top-level Entry', () => {
+      const entryCalls = getRelationships(result, 'CALLS').filter(
+        (call) => call.source === 'makeEntry' && call.target === 'Entry',
+      );
+
+      expect(entryCalls.map((call) => call.rel.targetId)).toEqual([
+        'Struct:Types.swift:Outer.Container.Entry',
+      ]);
+      expect(entryCalls.some((call) => call.rel.targetId === 'Struct:Standalone.swift:Entry')).toBe(
+        false,
+      );
+    });
+  },
+);
+
+// ---------------------------------------------------------------------------
+// F75: protocol property requirements (`var title: String { get }`) are
+// extracted as Property symbols owned by the protocol. Before the fix these
+// protocol_property_declaration nodes were dropped (the structure query and
+// field config only knew property_declaration).
+// ---------------------------------------------------------------------------
+
+describe.skipIf(!swiftAvailable)('Swift protocol property requirements (F75)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'swift-protocol-property'), () => {}, {
+      skipGraphPhases: true,
+    });
+  }, 60000);
+
+  it('detects the Repository protocol and its property requirements', () => {
+    expect(getNodesByLabel(result, 'Interface')).toContain('Repository');
+    const properties = getNodesByLabel(result, 'Property');
+    expect(properties).toContain('title');
+    expect(properties).toContain('count');
+    expect(properties).toContain('shared');
+  });
+
+  it('emits HAS_PROPERTY edges from the protocol to each requirement', () => {
+    const propEdges = getRelationships(result, 'HAS_PROPERTY');
+    expect(edgeSet(propEdges)).toEqual(
+      expect.arrayContaining(['Repository → title', 'Repository → count', 'Repository → shared']),
+    );
+  });
+
+  it('populates type + static metadata on protocol requirement Property nodes', () => {
+    const properties = getNodesByLabelFull(result, 'Property');
+
+    const title = properties.find(
+      (p) => p.name === 'title' && p.properties.filePath === 'Repository.swift',
+    );
+    expect(title).toBeDefined();
+    expect(title!.properties.declaredType).toBe('String');
+    expect(title!.properties.isStatic).toBe(false);
+
+    const count = properties.find(
+      (p) => p.name === 'count' && p.properties.filePath === 'Repository.swift',
+    );
+    expect(count).toBeDefined();
+    expect(count!.properties.declaredType).toBe('Int');
+
+    const shared = properties.find(
+      (p) => p.name === 'shared' && p.properties.filePath === 'Repository.swift',
+    );
+    expect(shared).toBeDefined();
+    expect(shared!.properties.isStatic).toBe(true);
+  });
+
+  it('still extracts the class stored property exactly once (regression)', () => {
+    const propEdges = getRelationships(result, 'HAS_PROPERTY');
+    const nameEdges = propEdges.filter((e) => e.target === 'name' && e.source === 'FileRepository');
+    expect(nameEdges).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F79: methods/members declared inside a Swift enum (enum_class_body) are
+// extracted via the proper body-node path. Before the fix they only resolved
+// through the generic findBodies fallback, which logs a dev-mode warning.
+// ---------------------------------------------------------------------------
+
+describe.skipIf(!swiftAvailable)('Swift enum members (F79)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'swift-enum-members'), () => {}, {
+      skipGraphPhases: true,
+    });
+  }, 60000);
+
+  it('extracts enum methods owned by the enum', () => {
+    const hasMethod = getRelationships(result, 'HAS_METHOD');
+    const enumMethods = hasMethod
+      .filter((e) => e.source === 'Direction')
+      .map((e) => e.target)
+      .sort();
+    expect(enumMethods).toContain('describe');
+    expect(enumMethods).toContain('make');
+  });
+
+  it('extracts each enum method exactly once (no double-count)', () => {
+    const hasMethod = getRelationships(result, 'HAS_METHOD');
+    const describeEdges = hasMethod.filter(
+      (e) => e.target === 'describe' && e.source === 'Direction',
+    );
+    expect(describeEdges).toHaveLength(1);
+  });
+
+  it('extracts an enum computed property as a Property of the enum', () => {
+    const propEdges = getRelationships(result, 'HAS_PROPERTY');
+    const labelEdge = propEdges.find((e) => e.target === 'label' && e.source === 'Direction');
+    expect(labelEdge).toBeDefined();
+  });
+
+  it('still extracts class methods (no regression / double-count)', () => {
+    const hasMethod = getRelationships(result, 'HAS_METHOD');
+    const headingEdges = hasMethod.filter((e) => e.target === 'heading' && e.source === 'Compass');
+    expect(headingEdges).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #3498 RC2: `swiftBindingScopeFor` hoists every method's return-type binding
+// onto the Module scope, so `svc.getUser().save()` types its receiver only if
+// the receiver fold walks up there (`hoistTypeBindingsToModule`). The hoisted
+// entries are keyed by bare method name, so the walk must also refuse a
+// same-named method of ANOTHER class — the second describe pins that.
+// ---------------------------------------------------------------------------
+
+/** Every CALLS target id emitted by `source` in `filePath`, sorted. */
+function swiftCallTargets(result: PipelineResult, filePath: string, source: string): string[] {
+  return getRelationships(result, 'CALLS')
+    .filter((edge) => edge.source === source && edge.sourceFilePath === filePath)
+    .map((edge) => edge.rel.targetId)
+    .sort();
+}
+
+describe.skipIf(!swiftAvailable)(
+  'Swift chained receivers through hoisted return types (#3498)',
+  () => {
+    let root: string;
+    let result: PipelineResult;
+
+    beforeAll(async () => {
+      root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-swift-hoisted-return-'));
+      writeFixtureRepo(root, {
+        'Models.swift': `class Address {
+    func save() {}
+}
+
+class User {
+    var address: Address = Address()
+    var optionalAddress: Address? = Address()
+    func save() {}
+}
+
+class Service {
+    func getUser() -> User { return User() }
+}
+
+class ChildService: Service {}
+
+extension Service {
+    func getProfile() -> User { return User() }
+}
+`,
+        'Callers.swift': `func plainChain(svc: Service) {
+    svc.getUser().save()
+}
+
+func plainDeepChain(svc: Service) {
+    svc.getUser().address.save()
+}
+
+func optionalChain(svc: Service) {
+    svc.getUser().optionalAddress?.save()
+}
+
+func nonNullAssert(svc: Service) {
+    svc.getUser().optionalAddress!.save()
+}
+
+func inheritedChain(child: ChildService) {
+    child.getUser().save()
+}
+
+func extensionChain(svc: Service) {
+    svc.getProfile().save()
+}
+`,
+      });
+      result = await runPipelineFromRepo(root, () => {});
+    }, 60000);
+
+    afterAll(() => {
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    it.each([
+      {
+        source: 'plainChain',
+        targets: ['Function:Models.swift:Service.getUser#0', 'Function:Models.swift:User.save#0'],
+      },
+      {
+        source: 'plainDeepChain',
+        targets: [
+          'Function:Models.swift:Address.save#0',
+          'Function:Models.swift:Service.getUser#0',
+        ],
+      },
+      {
+        source: 'optionalChain',
+        targets: [
+          'Function:Models.swift:Address.save#0',
+          'Function:Models.swift:Service.getUser#0',
+        ],
+      },
+      {
+        source: 'nonNullAssert',
+        targets: [
+          'Function:Models.swift:Address.save#0',
+          'Function:Models.swift:Service.getUser#0',
+        ],
+      },
+      {
+        // The owner itself declares nothing; the walk refuses the binding for
+        // `ChildService` and accepts it for the `Service` it inherits from.
+        source: 'inheritedChain',
+        targets: ['Function:Models.swift:Service.getUser#0', 'Function:Models.swift:User.save#0'],
+      },
+      {
+        // An extension member is owned by the extended type, and its binding is
+        // hoisted to the same Module scope.
+        source: 'extensionChain',
+        targets: [
+          'Function:Models.swift:Service.getProfile#0',
+          'Function:Models.swift:User.save#0',
+        ],
+      },
+    ])('resolves every call in $source to $targets', ({ source, targets }) => {
+      expect(swiftCallTargets(result, 'Callers.swift', source)).toEqual(targets);
+    });
+  },
+);
+
+describe.skipIf(!swiftAvailable)(
+  'Swift same-named methods on two classes do not share a hoisted return type (#3498)',
+  () => {
+    let root: string;
+    let result: PipelineResult;
+
+    beforeAll(async () => {
+      root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-swift-hoisted-collision-'));
+      // One Module-scope entry per method NAME: in each file the later class's
+      // `getUser` overwrites the earlier one's. Both orders are covered so the
+      // test does not depend on which one happens to win.
+      writeFixtureRepo(root, {
+        'Accounts.swift': `class User {
+    func save() {}
+}
+
+class Admin {
+    func save() {}
+}
+
+class A {
+    func getUser() -> User { return User() }
+}
+
+class B {
+    func getUser() -> Admin { return Admin() }
+}
+`,
+        'Reversed.swift': `class C {
+    func getUser() -> Admin { return Admin() }
+}
+
+class D {
+    func getUser() -> User { return User() }
+}
+`,
+        'Callers.swift': `func viaA(a: A) {
+    a.getUser().save()
+}
+
+func viaB(b: B) {
+    b.getUser().save()
+}
+
+func viaC(c: C) {
+    c.getUser().save()
+}
+
+func viaD(d: D) {
+    d.getUser().save()
+}
+`,
+      });
+      result = await runPipelineFromRepo(root, () => {});
+    }, 60000);
+
+    afterAll(() => {
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    // The module's bare-name return bindings are overwritten in both orders.
+    // Exact declaration return types must recover each class's own target.
+    it.each([
+      {
+        source: 'viaA',
+        targets: ['Function:Accounts.swift:A.getUser#0', 'Function:Accounts.swift:User.save#0'],
+      },
+      {
+        source: 'viaB',
+        targets: ['Function:Accounts.swift:Admin.save#0', 'Function:Accounts.swift:B.getUser#0'],
+      },
+      {
+        source: 'viaC',
+        targets: ['Function:Accounts.swift:Admin.save#0', 'Function:Reversed.swift:C.getUser#0'],
+      },
+      {
+        source: 'viaD',
+        targets: ['Function:Accounts.swift:User.save#0', 'Function:Reversed.swift:D.getUser#0'],
+      },
+    ])('resolves every call in $source to $targets', ({ source, targets }) => {
+      expect(swiftCallTargets(result, 'Callers.swift', source)).toEqual(targets);
+    });
+  },
+);

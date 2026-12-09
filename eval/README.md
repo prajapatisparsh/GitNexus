@@ -16,18 +16,19 @@ Evaluate whether GitNexus code intelligence improves AI agent performance on rea
 
 > **Recommended**: Use `native_augment` mode. It mirrors the Claude Code model — the agent gets both explicit GitNexus tools (fast bash commands) AND automatic enrichment of grep results with callers, callees, and execution flows. The agent decides when to use explicit tools vs rely on enriched search output.
 
-**Models supported:**
+**Models supported** (see `configs/models/` for the current list):
 
-- Claude 3.5 Haiku, Claude Sonnet 4, Claude Opus 4
-- MiniMax M1 2.5
+- Claude Haiku 4.5, Claude Sonnet 4, Claude Opus 4
+- MiniMax M1 2.5, MiniMax M2.5
 - GLM 4.7, GLM 5
+- DeepSeek
 - Any model supported by litellm (add a YAML config)
 
 ## Prerequisites
 
 - Python 3.11+
 - Docker (for SWE-bench containers)
-- Node.js 18+ (for GitNexus)
+- Node.js 22+ (for GitNexus)
 - API keys for your chosen models
 
 ## Setup
@@ -206,21 +207,23 @@ Parse the port as the last colon-segment (`split(':').pop()`) — not `split(':'
 # configs/modes/native_augment.yaml (or whichever mode you're running)
 environment:
   eval_server_port: 4849         # change if 4848 is already in use on the host
-  eval_server_host: "0.0.0.0"   # bind all interfaces — needed for cross-container setups
+  eval_server_host: "127.0.0.1" # the harness probes this address inside the container
 ```
 
-Defaults are `port: 4848` and `host: 127.0.0.1` (loopback only). Use `0.0.0.0` only when the agent container needs to reach the eval-server from a separate network namespace. The health probe and tool scripts connect via the configured bind host (defaulting to `127.0.0.1`), which is reachable for both loopback and all-interface binds.
+Defaults are `port: 4848` and `host: 127.0.0.1` (loopback only). The harness probes `127.0.0.1` without a bearer token, so it cannot confirm readiness for a token-protected server. For a manual cross-container probe, use the example below.
 
 `"localhost"` is also a valid `eval_server_host` value. The OS resolves it at bind time — typically `127.0.0.1` on dual-stack or IPv4-only systems, and `::1` on IPv6-only systems. The exact result depends on your `/etc/hosts` and `gai.conf`. The READY signal will reflect the actual bound address (e.g. `GITNEXUS_EVAL_SERVER_READY:127.0.0.1:4848` or `GITNEXUS_EVAL_SERVER_READY:[::1]:4848`), not the literal string `localhost`. Use this when you want the server to bind to whichever loopback address the OS prefers rather than forcing IPv4.
 
 **Running eval-server directly in Docker / Docker Compose:**
+
+Provide the same secret as `GITNEXUS_AUTH_TOKEN` in both containers' environments. Binding outside loopback requires it, and the health probe must send it too (see [eval-server authentication](../docs/cli-reference.md#authenticated-eval-server-binding)).
 
 ```bash
 # Bind to all interfaces so sibling containers can reach it
 gitnexus eval-server --host 0.0.0.0 --port 4848
 
 # Then probe from a sibling container via its service hostname
-curl http://eval-container:4848/health
+curl --fail --header "Authorization: Bearer ${GITNEXUS_AUTH_TOKEN}" http://eval-container:4848/health
 ```
 
 If you need a non-default port (e.g. to avoid conflicts), pass `--port <port>` alongside `--host`. The READY signal will reflect both:

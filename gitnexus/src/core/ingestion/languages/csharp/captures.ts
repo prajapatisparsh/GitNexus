@@ -17,14 +17,23 @@
  */
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
-import { nodeIfType, nodeToCapture, syntheticCapture } from '../../utils/ast-helpers.js';
+import {
+  nodeIfType,
+  nodeToCapture,
+  syntheticCapture,
+  walkNamedTree,
+} from '../../utils/ast-helpers.js';
 import { splitUsingDirective } from './import-decomposer.js';
+import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import { csharpNullableConstraints } from './nullable-heritage.js';
 import { computeCsharpArityMetadata } from './arity-metadata.js';
 import { synthesizeCsharpReceiverBinding } from './receiver-binding.js';
 import { getCsharpParser, getCsharpScopeQuery } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 
 /** Declaration anchors that carry function-like arity metadata. */
 const FUNCTION_DECL_TAGS = [
@@ -43,24 +52,27 @@ const FUNCTION_NODE_TYPES = [
   'local_function_statement',
 ] as const;
 
-const BUILTIN_TYPE_NAMES = new Set([
-  'bool',
-  'byte',
-  'char',
-  'decimal',
-  'double',
-  'float',
-  'int',
-  'long',
-  'object',
-  'sbyte',
-  'short',
-  'string',
-  'uint',
-  'ulong',
-  'ushort',
-  'void',
-]);
+const CSHARP_CALLABLE_CAPTURE_OPTIONS = {
+  functionNodeTypes: new Set([
+    ...FUNCTION_NODE_TYPES,
+    'lambda_expression',
+    'anonymous_method_expression',
+  ]),
+  callNodeTypes: new Set(['invocation_expression']),
+  parameterListNodeTypes: new Set(['parameter_list', 'argument_list']),
+  parameterNodeTypes: new Set(['parameter']),
+  bindingNodeTypes: new Set(['variable_declarator']),
+  assignmentNodeTypes: new Set(['assignment_expression']),
+  identifierNodeTypes: new Set(['identifier', 'generic_name']),
+  callableProtocolMethods: new Set(['Invoke']),
+  extractAssignment: (node: SyntaxNode) => {
+    if (node.type !== 'variable_declarator') return undefined;
+    const destination = node.childForFieldName('name');
+    const source = node.lastNamedChild;
+    if (destination === null || source === null || source.id === destination.id) return undefined;
+    return { destination, source };
+  },
+} as const;
 
 function shouldEmitReadMember(memberNode: SyntaxNode): boolean {
   const parent = memberNode.parent;
@@ -81,10 +93,11 @@ export function emitCsharpScopeCaptures(
   _filePath: string,
   cachedTree?: unknown,
 ): readonly CaptureMatch[] {
-  // Skip the parse when the caller (parse phase's scopeTreeCache)
-  // already produced a Tree for this source. Cache miss = re-parse,
-  // same as before. The cachedTree parameter is typed as `unknown` at
-  // the LanguageProvider contract layer; cast here at the use site.
+  // Reuse a pre-parsed Tree when the caller passes one via `cachedTree`; a
+  // miss re-parses. (The cache is currently always empty — its only producer,
+  // the sequential parser, was removed — so this re-parses in practice.) The
+  // cachedTree parameter is typed `unknown` at the LanguageProvider contract
+  // layer; cast here at the use site.
   let tree = cachedTree as ReturnType<ReturnType<typeof getCsharpParser>['parse']> | undefined;
   if (tree === undefined) {
     tree = parseSourceSafe(getCsharpParser(), sourceText, undefined, {
@@ -115,6 +128,19 @@ export function emitCsharpScopeCaptures(
       nodeMap[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0) continue;
+    // The grammar ends this node at the semicolon. Its lexical scope includes
+    // the declarations and usings that follow it in the compilation unit.
+    const namespace = grouped['@scope.namespace'];
+    if (namespace && nodeMap['@scope.namespace']?.type === 'file_scoped_namespace_declaration') {
+      grouped['@scope.namespace'] = {
+        ...namespace,
+        range: {
+          ...namespace.range,
+          endLine: tree.rootNode.endPosition.row + 1,
+          endCol: tree.rootNode.endPosition.column,
+        },
+      };
+    }
 
     // Decompose each `using_directive` so `interpretCsharpImport` sees
     // the kind/source/name/alias markers it consumes. Raw query match
@@ -130,6 +156,12 @@ export function emitCsharpScopeCaptures(
       }
       // Defensive fallback: emit the raw match so the extractor at
       // least sees an anchor, even without markers.
+      // Structural receiver chain for a call whose receiver is itself an
+      // expression, so resolution can type it by folding over structure
+      // instead of re-parsing the receiver's source text. Self-gating: a
+      // non-call match, an absent receiver, or a chain with no nameable base
+      // all leave `grouped` untouched.
+      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
       continue;
     }
@@ -148,6 +180,12 @@ export function emitCsharpScopeCaptures(
     // the AST in code. Mirrors Python's `self`/`cls` synthesis on
     // `@scope.function` matches.
     if (grouped['@scope.function'] !== undefined) {
+      // Structural receiver chain for a call whose receiver is itself an
+      // expression, so resolution can type it by folding over structure
+      // instead of re-parsing the receiver's source text. Self-gating: a
+      // non-call match, an absent receiver, or a chain with no nameable base
+      // all leave `grouped` untouched.
+      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
       const fnNode = nodeIfType(nodeMap['@scope.function'], ...FUNCTION_NODE_TYPES);
       if (fnNode !== null) {
@@ -162,6 +200,18 @@ export function emitCsharpScopeCaptures(
     // registry can narrow overloads (C# relies heavily on this). Mirrors
     // Python's captures.ts pattern — one anchor per match, so we find
     // the first tag that matches.
+    const formals = nodeMap['@declaration.type-parameters'];
+    if (formals?.parent && !grouped['@declaration.method']) {
+      const constraints = csharpNullableConstraints(formals.parent);
+      if (constraints) {
+        grouped['@declaration.template-constraints'] = syntheticCapture(
+          '@declaration.template-constraints',
+          formals,
+          JSON.stringify(constraints),
+        );
+      }
+    }
+
     const declTag = FUNCTION_DECL_TAGS.find((t) => grouped[t] !== undefined);
     if (declTag !== undefined) {
       const fnNode = nodeIfType(nodeMap[declTag], ...FUNCTION_NODE_TYPES);
@@ -181,11 +231,45 @@ export function emitCsharpScopeCaptures(
             String(arity.requiredParameterCount),
           );
         }
+        if (arity.declaredParameterTypes) {
+          grouped['@declaration.declared-parameter-types'] = syntheticCapture(
+            '@declaration.declared-parameter-types',
+            fnNode,
+            JSON.stringify(arity.declaredParameterTypes),
+          );
+        }
         if (arity.parameterTypes !== undefined) {
           grouped['@declaration.parameter-types'] = syntheticCapture(
             '@declaration.parameter-types',
             fnNode,
             JSON.stringify(arity.parameterTypes),
+          );
+        }
+      }
+    }
+
+    // Qualified constructor calls — `new Ns.Foo()`, `new A.B.Foo()`,
+    // `new Ns.Box<int>()` — bind only `@reference.call.constructor.qualified`
+    // with NO `@reference.name`, so the central extractor falls back to the
+    // whole-expression anchor and the reference name becomes the raw
+    // `new Ns.Foo()` text (never resolves). Derive the bare simple-name tail via
+    // the same `terminalTypeNameNode` helper the inheritance synth uses — it
+    // handles qualified_name, a generic tail (`Ns.Box<int>` → `Box`), and
+    // alias_qualified_name (`global::Ns.Foo`). Mirrors Java F35 (#1928).
+    if (
+      grouped['@reference.call.constructor.qualified'] !== undefined &&
+      grouped['@reference.name'] === undefined
+    ) {
+      const qNode = nodeMap['@reference.call.constructor.qualified'];
+      const nameNode = qNode === undefined ? null : terminalTypeNameNode(qNode);
+      if (nameNode !== null) {
+        grouped['@reference.name'] = nodeToCapture('@reference.name', nameNode);
+        const qText = qNode.text.trim();
+        if (qText.length > 0 && qText !== nameNode.text) {
+          grouped['@reference.qualified-name'] = syntheticCapture(
+            '@reference.qualified-name',
+            qNode,
+            qText,
           );
         }
       }
@@ -231,6 +315,12 @@ export function emitCsharpScopeCaptures(
       }
     }
 
+    // Structural receiver chain for a call whose receiver is itself an
+    // expression, so resolution can type it by folding over structure
+    // instead of re-parsing the receiver's source text. Self-gating: a
+    // non-call match, an absent receiver, or a chain with no nameable base
+    // all leave `grouped` untouched.
+    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
     out.push(grouped);
 
     // Synthesize primary-constructor declarations on class/record
@@ -257,7 +347,148 @@ export function emitCsharpScopeCaptures(
   }
 
   out.push(...synthesizeGenericTypeArgumentReferences(tree.rootNode));
+  out.push(...synthesizeCsharpInheritanceReferences(tree.rootNode));
+  out.push(...synthesizeCsharpConstructorInitializerReferences(tree.rootNode));
+  out.push(...synthesizeCallableFlowCaptures(tree.rootNode, CSHARP_CALLABLE_CAPTURE_OPTIONS));
 
+  return out;
+}
+
+/**
+ * Synthesize `@reference.call.constructor` captures for C# constructor
+ * initializers — `: base(...)` and `: this(...)` (F38 analog of Java #1928).
+ * tree-sitter-c-sharp models these as `constructor_initializer` nodes the scope
+ * query never matched, so the chained-constructor CALLS edges (derived ctor →
+ * base ctor; ctor → sibling overload) were silently dropped.
+ *
+ * The initializer carries no constructor name (the `base`/`this` child is a bare
+ * keyword token), so the target is resolved structurally:
+ *   - `this(...)` → the enclosing type's own simple name.
+ *   - `base(...)` → the enclosing class/record's base type, reduced to its bare
+ *     simple name via `terminalTypeNameNode`. C# requires the base class first in
+ *     a mixed list (`class C : Base, IFoo`); interface-only lists (`class C : IFoo`)
+ *     imply implicit `System.Object` — no `@reference` is emitted when the first
+ *     non-builtin base would be an interface-only target (resolution also drops
+ *     Interface-typed constructor targets in `free-call-fallback`).
+ * Arity is attached for overload disambiguation, mirroring `new X(...)`.
+ */
+function synthesizeCsharpConstructorInitializerReferences(root: SyntaxNode): CaptureMatch[] {
+  const out: CaptureMatch[] = [];
+  walkNamedTree(root, (node) => {
+    if (node.type !== 'constructor_initializer') return;
+
+    let kind: 'base' | 'this' | null = null;
+    for (let i = 0; i < node.childCount; i++) {
+      const t = node.child(i)?.type;
+      if (t === 'base' || t === 'this') {
+        kind = t;
+        break;
+      }
+    }
+    if (kind === null) return;
+
+    const enclosingType = findEnclosingTypeDeclaration(node);
+    if (enclosingType === null) return;
+
+    let targetNameNode: SyntaxNode | null = null;
+    if (kind === 'this') {
+      targetNameNode = enclosingType.childForFieldName('name');
+    } else {
+      const baseList = findNamedChild(enclosingType, 'base_list');
+      if (baseList === null) return;
+      // Prefer the first non-builtin entry (idiomatically the base class). When
+      // the list is interface-only (`class C : IFoo`), do not synthesize a
+      // `base(...)` ref — valid C# chains to implicit Object, not IFoo (#2046).
+      let sawNonBuiltin = false;
+      for (const base of baseList.namedChildren) {
+        if (base === null) continue;
+        const n = terminalTypeNameNode(base);
+        if (n === null || isCsharpReservedTypeKeyword(n.text)) continue;
+        sawNonBuiltin = true;
+        targetNameNode = n;
+        break;
+      }
+      if (!sawNonBuiltin) return;
+    }
+    if (targetNameNode === null) return;
+
+    const argList = findNamedChild(node, 'argument_list');
+    const arity =
+      argList === null
+        ? 0
+        : argList.namedChildren.filter((c) => c !== null && c.type === 'argument').length;
+
+    out.push({
+      '@reference.call.constructor': nodeToCapture('@reference.call.constructor', node),
+      '@reference.name': nodeToCapture('@reference.name', targetNameNode),
+      '@reference.arity': syntheticCapture('@reference.arity', node, String(arity)),
+    });
+  });
+  return out;
+}
+
+function findEnclosingTypeDeclaration(node: SyntaxNode): SyntaxNode | null {
+  let cur: SyntaxNode | null = node.parent;
+  while (cur !== null) {
+    if (
+      cur.type === 'class_declaration' ||
+      cur.type === 'struct_declaration' ||
+      cur.type === 'record_declaration'
+    ) {
+      return cur;
+    }
+    cur = cur.parent;
+  }
+  return null;
+}
+
+/**
+ * Synthesize `@reference.inherits` captures from C# base lists so the
+ * registry-primary scope-resolution path emits EXTENDS / IMPLEMENTS edges
+ * (mirrors C++ `emitCppInheritanceCaptures`). Without this, C# inheritance
+ * edges came only from the legacy heritage-capture leg (removed in #942),
+ * which is dropped for registry-primary languages in the worker pipeline
+ * (issue #1951).
+ *
+ * Scope covers every `base_list`-bearing declaration the legacy heritage
+ * leg matched: `class_declaration`, `interface_declaration`,
+ * `record_declaration`, and `struct_declaration`. Records and structs were
+ * dropped before (#1951): a `record R(...) : Base(args), IFoo` or
+ * `struct S : IFoo, ns.IBar` produced no registry-primary inheritance edge
+ * even though the legacy heritage query covered them. The
+ * EXTENDS-vs-IMPLEMENTS split is decided downstream from the resolved target's
+ * symbol kind (`preEmitInheritanceEdges`), so all bases are emitted with the
+ * same `inherits` kind here; the base lookup name is normalized to its bare
+ * simple identifier (`IRepository<T>` → `IRepository`, `A.B.IFace` → `IFace`,
+ * `Base(args)` primary-ctor base → `Base`, `MyAlias::Foo` → `Foo`) to match
+ * the V1 simple-name `findClassBindingInScope` contract — exactly the bare
+ * text `normalizeSupertypeName` (supertype-alternation.ts) reduces each shape
+ * to on the legacy leg.
+ */
+function synthesizeCsharpInheritanceReferences(root: SyntaxNode): CaptureMatch[] {
+  const out: CaptureMatch[] = [];
+  walkNamedTree(root, (node) => {
+    if (
+      node.type !== 'class_declaration' &&
+      node.type !== 'interface_declaration' &&
+      node.type !== 'record_declaration' &&
+      node.type !== 'struct_declaration'
+    ) {
+      return;
+    }
+    const baseList = findNamedChild(node, 'base_list');
+    if (baseList === null) return;
+    for (const base of baseList.namedChildren) {
+      if (base === null) continue;
+      const nameNode = terminalTypeNameNode(base);
+      if (nameNode === null) continue;
+      if (isCsharpReservedTypeKeyword(nameNode.text)) continue;
+      out.push({
+        '@reference.inherits': nodeToCapture('@reference.inherits', base),
+        '@reference.name': nodeToCapture('@reference.name', nameNode),
+      });
+    }
+  });
   return out;
 }
 
@@ -265,7 +496,7 @@ function synthesizeGenericTypeArgumentReferences(root: SyntaxNode): CaptureMatch
   const out: CaptureMatch[] = [];
   // Treat all generic type arguments as static type references, including
   // declaration signatures and call-site generic instantiations.
-  visit(root, (node) => {
+  walkNamedTree(root, (node) => {
     if (node.type !== 'generic_name') return;
     const args = findNamedChild(node, 'type_argument_list');
     if (args === null) return;
@@ -274,7 +505,7 @@ function synthesizeGenericTypeArgumentReferences(root: SyntaxNode): CaptureMatch
       if (arg === null) continue;
       const nameNode = terminalTypeNameNode(arg);
       if (nameNode === null) continue;
-      if (BUILTIN_TYPE_NAMES.has(nameNode.text)) continue;
+      if (isCsharpReservedTypeKeyword(nameNode.text)) continue;
       out.push({
         '@reference.type': nodeToCapture('@reference.type', nameNode),
         '@reference.name': nodeToCapture('@reference.name', nameNode),
@@ -290,8 +521,28 @@ function terminalTypeNameNode(node: SyntaxNode): SyntaxNode | null {
       return node;
     case 'nullable_type':
       return node.firstNamedChild === null ? null : terminalTypeNameNode(node.firstNamedChild);
-    case 'qualified_name':
-      return node.lastNamedChild;
+    case 'qualified_name': {
+      // `A.B.Base` -> tail identifier `Base`; `A.B.Base<T>` -> the tail is a
+      // `generic_name`, so recurse to drop the type arguments and reach the
+      // bare base identifier (#1951).
+      const tail = node.lastNamedChild;
+      return tail === null ? null : terminalTypeNameNode(tail);
+    }
+    case 'alias_qualified_name': {
+      // `MyAlias::Foo` / `global::IDisposable` -> the `name` field is the bare
+      // identifier (the `alias` is the qualifier). Mirrors
+      // normalizeSupertypeName's `name`-field reduction for this shape (#1951).
+      const name = node.childForFieldName('name');
+      return name === null ? null : terminalTypeNameNode(name);
+    }
+    case 'primary_constructor_base_type': {
+      // record base with a constructor call: `Base(args)` / `pkg.Base(id)` /
+      // `Box<int>(id)`. The `type` field holds the supertype (identifier /
+      // qualified_name / generic_name); the trailing argument_list is dropped.
+      // Mirrors normalizeSupertypeName's `type`-field reduction (#1951).
+      const type = node.childForFieldName('type');
+      return type === null ? null : terminalTypeNameNode(type);
+    }
     case 'generic_name':
       // generic_name has no `name` field (verified by real parse, #1920); the
       // base identifier is the first named child.
@@ -306,13 +557,6 @@ function findNamedChild(node: SyntaxNode, type: string): SyntaxNode | null {
     if (child !== null && child.type === type) return child;
   }
   return null;
-}
-
-function visit(node: SyntaxNode, cb: (node: SyntaxNode) => void): void {
-  cb(node);
-  for (const child of node.namedChildren) {
-    if (child !== null) visit(child, cb);
-  }
 }
 
 /** C# 12 primary constructor: `class X(a, b) { }` / `record X(a, b)`.

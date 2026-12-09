@@ -358,4 +358,56 @@ describe('checkCwdMatch', () => {
       await sibling.cleanup();
     }
   });
+
+  it('handles root-level path roots (e.g. "/") in checkCwdMatch', async () => {
+    const rootPath = path.resolve('/');
+    // A root has no basename to take a registry name from, so it is given one.
+    await registerRepo(
+      rootPath,
+      {
+        repoPath: rootPath,
+        lastCommit: 'somecommit',
+        indexedAt: new Date().toISOString(),
+      },
+      { name: 'root-repo' },
+    );
+
+    // Exact match
+    const m1 = await checkCwdMatch(rootPath);
+    expect(m1.match).toBe('path');
+    expect(m1.entry?.path).toBe(rootPath);
+
+    // Nested path match
+    const nested = path.join(rootPath, 'src');
+    const m2 = await checkCwdMatch(nested);
+    expect(m2.match).toBe('path');
+    expect(m2.entry?.path).toBe(rootPath);
+  });
+
+  if (process.platform === 'win32') {
+    it('handles Windows drive-root (e.g. "C:\\") in checkCwdMatch', async () => {
+      const rootPath = 'C:\\';
+      // A drive root has no basename to take a registry name from, so it is given one.
+      await registerRepo(
+        rootPath,
+        {
+          repoPath: rootPath,
+          lastCommit: 'somecommit',
+          indexedAt: new Date().toISOString(),
+        },
+        { name: 'drive-root-repo' },
+      );
+
+      // Exact match
+      const m1 = await checkCwdMatch(rootPath);
+      expect(m1.match).toBe('path');
+      expect(m1.entry?.path).toBe(rootPath);
+
+      // Nested path match
+      const nested = 'C:\\src';
+      const m2 = await checkCwdMatch(nested);
+      expect(m2.match).toBe('path');
+      expect(m2.entry?.path).toBe(rootPath);
+    });
+  }
 });

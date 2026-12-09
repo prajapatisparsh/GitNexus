@@ -19,11 +19,41 @@ import {
   GLMConfig,
   DeepSeekConfig,
   ProviderConfig,
+  MINIMAX_MODEL_IDS,
 } from './types';
 import { DEFAULT_OPENROUTER_BASE_URL, DEFAULT_OLLAMA_BASE_URL } from '../../config/ui-constants';
 import { resilientFetch } from 'gitnexus-shared';
 
 const STORAGE_KEY = 'gitnexus-llm-settings';
+
+const mergeMiniMaxSettings = (
+  stored?: LLMSettings['minimax'],
+): NonNullable<LLMSettings['minimax']> => {
+  const merged = {
+    ...DEFAULT_LLM_SETTINGS.minimax,
+    ...stored,
+  };
+
+  if (!(MINIMAX_MODEL_IDS as readonly string[]).includes(merged.model ?? '')) {
+    return {
+      ...merged,
+      model: DEFAULT_LLM_SETTINGS.minimax?.model,
+      thinkingMode: DEFAULT_LLM_SETTINGS.minimax?.thinkingMode,
+    };
+  }
+
+  return merged;
+};
+
+// Former defaults that are saved in existing browsers and no longer served.
+const RETIRED_GEMINI_DEFAULT = 'gemini-2.0-flash';
+const RETIRED_ANTHROPIC_DEFAULT = 'claude-sonnet-4-20250514';
+
+const replaceRetiredModel = <T extends { model?: string }>(
+  settings: T,
+  retired: string,
+  replacement?: string,
+): T => (settings.model === retired ? { ...settings, model: replacement } : settings);
 
 const mergeWithDefaults = (parsed?: Partial<LLMSettings> | null): LLMSettings => ({
   ...DEFAULT_LLM_SETTINGS,
@@ -36,14 +66,22 @@ const mergeWithDefaults = (parsed?: Partial<LLMSettings> | null): LLMSettings =>
     ...DEFAULT_LLM_SETTINGS.azureOpenAI,
     ...parsed?.azureOpenAI,
   },
-  gemini: {
-    ...DEFAULT_LLM_SETTINGS.gemini,
-    ...parsed?.gemini,
-  },
-  anthropic: {
-    ...DEFAULT_LLM_SETTINGS.anthropic,
-    ...parsed?.anthropic,
-  },
+  gemini: replaceRetiredModel(
+    {
+      ...DEFAULT_LLM_SETTINGS.gemini,
+      ...parsed?.gemini,
+    },
+    RETIRED_GEMINI_DEFAULT,
+    DEFAULT_LLM_SETTINGS.gemini?.model,
+  ),
+  anthropic: replaceRetiredModel(
+    {
+      ...DEFAULT_LLM_SETTINGS.anthropic,
+      ...parsed?.anthropic,
+    },
+    RETIRED_ANTHROPIC_DEFAULT,
+    DEFAULT_LLM_SETTINGS.anthropic?.model,
+  ),
   ollama: {
     ...DEFAULT_LLM_SETTINGS.ollama,
     ...parsed?.ollama,
@@ -52,10 +90,7 @@ const mergeWithDefaults = (parsed?: Partial<LLMSettings> | null): LLMSettings =>
     ...DEFAULT_LLM_SETTINGS.openrouter,
     ...parsed?.openrouter,
   },
-  minimax: {
-    ...DEFAULT_LLM_SETTINGS.minimax,
-    ...parsed?.minimax,
-  },
+  minimax: mergeMiniMaxSettings(parsed?.minimax),
   glm: {
     ...DEFAULT_LLM_SETTINGS.glm,
     ...parsed?.glm,
@@ -426,18 +461,13 @@ export const getAvailableModels = (provider: LLMProvider): string[] => {
       // Azure models depend on deployment, so we show common ones
       return ['gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'gpt-4', 'gpt-35-turbo'];
     case 'gemini':
-      return ['gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.5-flash', 'gemini-1.0-pro'];
+      return ['gemini-3.6-flash', 'gemini-3.8-flash'];
     case 'anthropic':
-      return [
-        'claude-sonnet-4-20250514',
-        'claude-3-5-sonnet-20241022',
-        'claude-3-5-haiku-20241022',
-        'claude-3-opus-20240229',
-      ];
+      return ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-haiku-4-5'];
     case 'ollama':
       return ['llama3.2', 'llama3.1', 'mistral', 'codellama', 'deepseek-coder'];
     case 'minimax':
-      return ['MiniMax-M2.5', 'MiniMax-M2.5-highspeed'];
+      return [...MINIMAX_MODEL_IDS];
     case 'glm':
       return ['GLM-5', 'GLM-5-Turbo', 'GLM-4.7', 'GLM-4.5'];
     case 'deepseek':

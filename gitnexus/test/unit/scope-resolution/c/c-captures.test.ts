@@ -198,6 +198,14 @@ describe('emitCScopeCaptures — other declarations', () => {
     expect(m!['@declaration.name'].text).toBe('x');
   });
 
+  it('captures all names in mixed initialized and uninitialized declarations', () => {
+    const matches = allMatches('void f(void) { int a = 1, b, *p, c = 3, d; }', (t) =>
+      t.includes('@declaration.variable'),
+    );
+    const names = matches.map((m) => m['@declaration.name'].text).sort();
+    expect(names).toEqual(['a', 'b', 'c', 'd', 'p']);
+  });
+
   it('captures macro as @declaration.macro', () => {
     const m = findMatch('#define MAX 100', (t) => t.includes('@declaration.macro'));
     expect(m).toBeDefined();
@@ -295,7 +303,11 @@ describe('emitCScopeCaptures — arity metadata', () => {
     );
     expect(m).toBeDefined();
     const types = JSON.parse(m!['@declaration.parameter-types'].text);
-    expect(types).toEqual(['int', 'float']);
+    expect(types).toEqual(['int', 'double']);
+    expect(JSON.parse(m!['@declaration.parameter-type-classes'].text)).toEqual([
+      { base: 'int', cv: 'none', indirection: 'value', pointerDepth: 0 },
+      { base: 'double', cv: 'none', indirection: 'value', pointerDepth: 0 },
+    ]);
   });
 
   it('(void) parameter list yields zero parameters', () => {
@@ -364,5 +376,17 @@ describe('emitCScopeCaptures — static storage class', () => {
   it('static pointer-return functions are detected', () => {
     emitCScopeCaptures('static char *get_buffer(void) { return 0; }', 'a.c');
     expect(isStaticName('a.c', 'get_buffer')).toBe(true);
+  });
+});
+
+describe('emitCScopeCaptures — callable-flow signatures', () => {
+  it('variadic function-pointer signatures carry the "..." sentinel and no fixed arity (#2522)', () => {
+    const match = findMatch(
+      'int vlog(const char *fmt, ...) { return 0; }\nint entry(void) { int (*emit)(const char *, ...) = vlog; return 0; }',
+      (tags) => tags.includes('@callable-flow.seed'),
+    );
+    expect(match).toBeDefined();
+    expect(match?.['@callable-flow.expected-types']?.text).toBe('["char","..."]');
+    expect(match?.['@callable-flow.expected-arity']).toBeUndefined();
   });
 });

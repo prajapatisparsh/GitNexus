@@ -10,6 +10,13 @@ import {
   getAvailableModels,
   getProviderCapabilities,
 } from '../../src/core/llm/settings-service';
+import {
+  DEFAULT_LLM_SETTINGS,
+  getMiniMaxModelCapabilities,
+  MINIMAX_ANTHROPIC_BASE_URLS,
+  MINIMAX_MODEL_IDS,
+} from '../../src/core/llm/types';
+import { createChatModel } from '../../src/core/llm/agent';
 
 describe('loadSettings', () => {
   it('returns defaults when nothing is stored', () => {
@@ -17,6 +24,11 @@ describe('loadSettings', () => {
     expect(settings.activeProvider).toBeDefined();
     expect(settings.openai).toBeDefined();
     expect(settings.ollama).toBeDefined();
+    expect(settings.minimax).toMatchObject({
+      model: MINIMAX_MODEL_IDS[0],
+      baseUrl: MINIMAX_ANTHROPIC_BASE_URLS.global_en,
+      thinkingMode: 'adaptive',
+    });
   });
 
   it('merges stored values with defaults', () => {
@@ -33,6 +45,30 @@ describe('loadSettings', () => {
     expect(settings.ollama.model).toBe('qwen3-coder:30b');
     // Should still have other provider defaults
     expect(settings.openai).toBeDefined();
+  });
+
+  it('migrates unsupported legacy MiniMax models to the current default', () => {
+    sessionStorage.setItem(
+      'gitnexus-llm-settings',
+      JSON.stringify({
+        activeProvider: 'minimax',
+        minimax: {
+          apiKey: 'minimax-test-key',
+          model: 'MiniMax-M2.5',
+          temperature: 0.1,
+        },
+      }),
+    );
+
+    const settings = loadSettings();
+    expect(settings.minimax).toMatchObject({
+      model: MINIMAX_MODEL_IDS[0],
+      thinkingMode: 'adaptive',
+    });
+
+    const model = createChatModel(getActiveProviderConfig()!) as any;
+    expect(model.model).toBe(MINIMAX_MODEL_IDS[0]);
+    expect(model.thinking).toEqual({ type: 'adaptive' });
   });
 
   it('returns defaults on corrupted JSON', () => {
@@ -54,6 +90,40 @@ describe('loadSettings', () => {
     expect(settings.ollama.model).toBe('migrated-model');
     expect(sessionStorage.getItem('gitnexus-llm-settings')).not.toBeNull();
     expect(localStorage.getItem('gitnexus-llm-settings')).toBeNull();
+  });
+});
+
+describe('loadSettings retired default models', () => {
+  const RETIRED = {
+    gemini: { apiKey: 'g-key', model: 'gemini-2.0-flash' },
+    anthropic: { apiKey: 'a-key', model: 'claude-sonnet-4-20250514' },
+  };
+
+  it.each([
+    ['sessionStorage', () => sessionStorage],
+    ['legacy localStorage', () => localStorage],
+  ])('migrates saved retired defaults from %s', (_name, storage) => {
+    storage().setItem('gitnexus-llm-settings', JSON.stringify(RETIRED));
+
+    const settings = loadSettings();
+    expect(settings.gemini?.model).toBe(DEFAULT_LLM_SETTINGS.gemini?.model);
+    expect(settings.anthropic?.model).toBe(DEFAULT_LLM_SETTINGS.anthropic?.model);
+    expect(settings.gemini?.apiKey).toBe('g-key');
+    expect(settings.anthropic?.apiKey).toBe('a-key');
+  });
+
+  it('keeps custom model selections', () => {
+    sessionStorage.setItem(
+      'gitnexus-llm-settings',
+      JSON.stringify({
+        gemini: { model: 'gemini-3.8-flash' },
+        anthropic: { model: 'claude-haiku-4-5' },
+      }),
+    );
+
+    const settings = loadSettings();
+    expect(settings.gemini?.model).toBe('gemini-3.8-flash');
+    expect(settings.anthropic?.model).toBe('claude-haiku-4-5');
   });
 });
 
@@ -116,6 +186,26 @@ describe('getActiveProviderConfig', () => {
     expect(config!.provider).toBe('deepseek');
   });
 
+  it('returns the regional endpoint and thinking mode for MiniMax', () => {
+    const settings = loadSettings();
+    settings.activeProvider = 'minimax';
+    settings.minimax = {
+      ...settings.minimax,
+      apiKey: 'minimax-test-key',
+      model: MINIMAX_MODEL_IDS[0],
+      baseUrl: MINIMAX_ANTHROPIC_BASE_URLS.cn_zh,
+      thinkingMode: 'disabled',
+    };
+    saveSettings(settings);
+
+    expect(getActiveProviderConfig()).toMatchObject({
+      provider: 'minimax',
+      model: MINIMAX_MODEL_IDS[0],
+      baseUrl: MINIMAX_ANTHROPIC_BASE_URLS.cn_zh,
+      thinkingMode: 'disabled',
+    });
+  });
+
   it('returns null for openrouter with empty API key', () => {
     const settings = loadSettings();
     settings.activeProvider = 'openrouter';
@@ -159,8 +249,22 @@ describe('getAvailableModels', () => {
   it('returns models for known providers', () => {
     expect(getAvailableModels('openai').length).toBeGreaterThan(0);
     expect(getAvailableModels('ollama').length).toBeGreaterThan(0);
-    expect(getAvailableModels('anthropic')).toContain('claude-sonnet-4-20250514');
+    expect(getAvailableModels('anthropic')).toContain('claude-sonnet-5-5');
     expect(getAvailableModels('deepseek')).toContain('deepseek-v4-flash');
+    expect(getAvailableModels('minimax')).toEqual([...MINIMAX_MODEL_IDS]);
+  });
+
+  it('describes MiniMax model input and thinking capabilities', () => {
+    expect(getMiniMaxModelCapabilities(MINIMAX_MODEL_IDS[0])).toEqual({
+      contextWindow: 1_000_000,
+      inputModalities: ['text', 'image', 'video'],
+      thinkingModes: ['adaptive', 'disabled'],
+    });
+    expect(getMiniMaxModelCapabilities(MINIMAX_MODEL_IDS[1])).toEqual({
+      contextWindow: 204_800,
+      inputModalities: ['text'],
+      thinkingModes: ['always_on'],
+    });
   });
 
   it('returns empty array for unknown provider', () => {

@@ -1,10 +1,13 @@
 import { Worker } from 'node:worker_threads';
 import os from 'node:os';
+import { effectiveRamBytes } from '../utils/effective-ram.js';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { logger } from '../../logger.js';
 import { createQuarantine } from './quarantine.js';
+import type { ParseWorkerInput } from './parse-worker.js';
+import { spawnWithOwnHeapLimit } from './worker-heap-limit.js';
 
 /**
  * Worker IPC uses Node's native `worker.postMessage(value, transferList)`
@@ -19,7 +22,7 @@ import { createQuarantine } from './quarantine.js';
  * removing it cut one full structured-clone pass per message.
  *
  * Sub-batch dispatch payload shape:
- *   `{ type: 'sub-batch', files: Array<{ path: string; content: Uint8Array }> }`
+ *   `{ type: 'sub-batch', files: Array<{ path: string; content: Uint8Array; cacheKey?: string; parseContext?: string }> }`
  *
  * The file `content` is a `Uint8Array` (not a string) so its
  * underlying `ArrayBuffer` can be transferred zero-copy via
@@ -34,8 +37,6 @@ import { createQuarantine } from './quarantine.js';
  * bypasses the pool, so transferring its outputs is safe.
  */
 
-type ParseWorkerItem = { path: string; content: string };
-
 /**
  * Type guard: every element of `items` has the parse-worker shape
  * (`{path: string, content: string}`). Used to narrow the generic input
@@ -45,7 +46,7 @@ type ParseWorkerItem = { path: string; content: string };
  */
 function isParseWorkerItemArray<T>(
   items: readonly T[],
-): items is readonly T[] & readonly ParseWorkerItem[] {
+): items is readonly T[] & readonly ParseWorkerInput[] {
   if (items.length === 0) return false;
   for (const it of items) {
     if (it == null || typeof it !== 'object') return false;
@@ -70,7 +71,10 @@ function isParseWorkerItemArray<T>(
  */
 export function buildDispatchMessage<T>(items: readonly T[]): {
   message:
-    | { type: 'sub-batch'; files: Array<{ path: string; content: Uint8Array }> }
+    | {
+        type: 'sub-batch';
+        files: ParseWorkerInput<Uint8Array>[];
+      }
     | {
         type: 'sub-batch';
         files: readonly T[];
@@ -81,13 +85,18 @@ export function buildDispatchMessage<T>(items: readonly T[]): {
     return { message: { type: 'sub-batch', files: items } };
   }
 
-  // After the type guard, `items` is narrowed to `readonly ParseWorkerItem[]`.
+  // After the type guard, `items` is narrowed to `readonly ParseWorkerInput[]`.
   const encoder = new TextEncoder();
-  const files: Array<{ path: string; content: Uint8Array }> = [];
+  const files: ParseWorkerInput<Uint8Array>[] = [];
   const transferList: ArrayBuffer[] = [];
   for (const item of items) {
     const u8 = encoder.encode(item.content);
-    files.push({ path: item.path, content: u8 });
+    files.push({
+      path: item.path,
+      content: u8,
+      ...(item.cacheKey === undefined ? {} : { cacheKey: item.cacheKey }),
+      ...(item.parseContext === undefined ? {} : { parseContext: item.parseContext }),
+    });
     transferList.push(u8.buffer as ArrayBuffer);
   }
   return {
@@ -95,20 +104,63 @@ export function buildDispatchMessage<T>(items: readonly T[]): {
     transferList,
   };
 }
+/**
+ * One content-addressed parse-cache chunk's worth of work inside a pool round.
+ * See {@link WorkerPool.dispatchGroups}.
+ */
+export interface DispatchGroup<TInput> {
+  readonly items: readonly TInput[];
+  /**
+   * Chunk hash tagged onto every job derived from `items`, exactly as the
+   * `chunkHash` argument of {@link WorkerPool.dispatch} does for a lone chunk.
+   */
+  readonly chunkHash?: string;
+}
+
 export interface WorkerPool {
   /**
-   * Dispatch items across workers. Items are split into bounded jobs, each job
-   * is committed independently, and stalled jobs are split/retried locally.
+   * Dispatch several content-addressed chunks in ONE pool round.
+   *
+   * `dispatch` is a barrier: it resolves only once every job it created has
+   * committed, so dispatching one small parse-cache pack at a time leaves most
+   * slots idle for the whole round-trip. Stable packs are keyed by
+   * `(language, hash(path) % 128)`, which routinely yields packs far below the
+   * byte budget — on this repo, 1285 packs where the budget alone needs 16, and
+   * 549 of them hold a single file. Batching packs into one round removes those
+   * barriers without touching pack identity: jobs are still cut at group
+   * boundaries, so each job carries exactly one `chunkHash` and every result
+   * stays attributable to the pack that owns its cache key.
+   *
+   * Returns one result array per input group, in input order. A group whose
+   * items were all quarantined yields an empty array.
+   *
+   * Required, not optional. `getQuarantinedPaths?` and `getStats?` below are
+   * marked optional as a compatibility accommodation for `WorkerPool` shapes
+   * that predate them — not as a convention for new members. Making this one
+   * optional would force a `?.` plus a fallback branch at its only production
+   * call site, and that branch could never run.
+   */
+  dispatchGroups<TInput, TResult>(
+    groups: readonly DispatchGroup<TInput>[],
+    onProgress?: (filesProcessed: number) => void,
+  ): Promise<TResult[][]>;
+
+  /**
+   * Dispatch ONE chunk across workers — {@link WorkerPool.dispatchGroups} with
+   * a single group. Items are split into bounded jobs, each job is committed
+   * independently, and stalled jobs are split/retried locally.
    *
    * Files in {@link WorkerPool.getQuarantinedPaths} are filtered out before
    * dispatch — they have already caused a worker death this pool lifetime and
-   * are not safe to re-attempt in workers. The caller is responsible for
-   * routing them (e.g. to sequential fallback); inspect the quarantine
-   * snapshot before and after each dispatch.
+   * are not safe to re-attempt in workers. They are dropped from the run (the
+   * sequential fallback that once re-parsed them was removed); inspect the
+   * quarantine snapshot before and after each dispatch to surface skipped files
+   * in diagnostics.
    */
   dispatch<TInput, TResult>(
     items: TInput[],
     onProgress?: (filesProcessed: number) => void,
+    chunkHash?: string,
   ): Promise<TResult[]>;
 
   /** Terminate all workers. Must be called when done. */
@@ -176,6 +228,10 @@ export interface WorkerPoolStats {
 }
 
 export interface WorkerPoolOptions {
+  /** Per-run old-generation allocation; overrides the process-wide environment default. */
+  heapLimitMb?: number;
+  /** Refuse to release the parser reservation while a retired native worker still runs. */
+  requireDrain?: boolean;
   subBatchSize?: number;
   subBatchMaxBytes?: number;
   subBatchIdleTimeoutMs?: number;
@@ -192,8 +248,8 @@ export interface WorkerPoolOptions {
    * Hard ceiling on total wall time the pool will spend retrying / splitting
    * any single job. Combined with `timeoutBackoffFactor`, this prevents
    * exponentially-growing retry waits from accumulating into multi-hour
-   * stalls before the pool finally surfaces the bad file to sequential
-   * fallback. Default 5x `subBatchIdleTimeoutMs`.
+   * stalls before the pool finally quarantines the bad file and proceeds
+   * without it. Default 5x `subBatchIdleTimeoutMs`.
    */
   maxCumulativeTimeoutMs?: number;
   /**
@@ -204,11 +260,77 @@ export interface WorkerPoolOptions {
    */
   consecutiveFailureThreshold?: number;
   /**
+   * Startup budget in milliseconds for a replacement worker to emit the
+   * `{type:'ready'}` handshake before the pool treats it as a startup
+   * crash (see {@link waitForWorkerReady}). Default 5000; also overridable
+   * via `GITNEXUS_WORKER_READY_TIMEOUT_MS`, mirroring
+   * `GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS`. On a slow or heavily loaded
+   * host, a full pool of workers cold-starting concurrently can
+   * legitimately need more than 5s to load the native grammar bindings —
+   * without the override every slot times out and the pool misclassifies
+   * the slow start as a deterministic startup crash-loop, aborting the
+   * whole analyze.
+   */
+  workerReadyTimeoutMs?: number;
+  /**
    * Test-only injection point for the Worker constructor. When provided,
    * the pool uses this factory instead of `new Worker(workerUrl)`. Production
    * code should leave this unset.
    */
   workerFactory?: (workerUrl: URL) => Worker;
+  /**
+   * Test-only injection point for the main-thread stall probe (#2649):
+   * returns cumulative event-loop stall in ms. When provided, the pool
+   * skips its heartbeat tracker and reads this instead. Production code
+   * should leave this unset.
+   */
+  stallMsProbe?: () => number;
+  /**
+   * Storage path for the disk-backed ParsedFile store (#1983 parallel
+   * serialization). When set, it is baked into every spawned worker's
+   * `workerData` so the worker writes its own ParsedFile shards to disk
+   * instead of returning them over the MessageChannel for the main thread to
+   * serialize. Immutable for the run; captured in the default factory closure
+   * so RESPAWNED workers inherit it automatically (all spawn sites reuse the
+   * same factory). `undefined` ⇒ workers fall back to returning ParsedFiles in
+   * the result (small-repo / no-storage path).
+   */
+  parsedFileStoreStoragePath?: string;
+  /** Internal: emit independently encoded file results inside batched jobs. */
+  fileResults?: boolean;
+  /**
+   * Directory for the DURABLE, content-addressed ParsedFile store
+   * (`getDurableParsedFileDir`). Retained for legacy chunk callers; the default
+   * per-file path pins packed scope sections instead. When set (alongside a chunk hash on the
+   * dispatch), the worker ALSO writes its ParsedFiles to a content-addressed
+   * shard keyed by chunk hash so a future warm parse-cache hit can restore
+   * them without re-parsing (#2038 warm-cache coverage). Baked into every
+   * worker's `workerData` exactly like {@link parsedFileStoreStoragePath}.
+   * `undefined` ⇒ no durable write.
+   */
+  durableParsedFileStoragePath?: string;
+  /**
+   * CFG/PDG opt-in (#2081 M1). Baked into every spawned worker's `workerData`
+   * (like the store paths above); when `true`, workers build a per-function
+   * control-flow graph from the tree-sitter AST and attach it to
+   * `ParsedFile.cfgSideChannel`. `undefined`/`false` ⇒ no CFG work.
+   */
+  pdg?: boolean;
+  /** Per-function source-line cap for worker-side CFG construction (0 ⇒ no cap). */
+  pdgMaxFunctionLines?: number;
+  /**
+   * Max wall time `terminate()` waits for a retired worker that has NOT yet
+   * reached a JS-visible safe point before giving up on terminating it
+   * (#2432). Terminating a worker thread that is inside an N-API call aborts
+   * the whole process (`Napi::Error` → `std::terminate` → SIGABRT) — and the
+   * same abort fires at plain process exit, so the drain is what makes
+   * shutdown safe. On expiry the worker is left running (unref'd, with its
+   * at-safe-point terminate listener still armed) and a diagnostic is logged.
+   * Default 30000ms — above the C++ capture budget
+   * (`GITNEXUS_CPP_CAPTURE_BUDGET_MS`, 20000ms) so the drain converges for
+   * the known pathological class. 0 ⇒ no wait (test hook).
+   */
+  shutdownDrainMs?: number;
 }
 
 export class WorkerPoolDispatchError extends Error {
@@ -265,12 +387,37 @@ export class WorkerPoolInitializationError extends WorkerPoolDispatchError {
   }
 }
 
+/**
+ * Thrown when a caller asks GitNexus to parse without the worker pool —
+ * `--workers 0`, `GITNEXUS_WORKER_POOL_SIZE=0`, or `skipWorkers: true`.
+ *
+ * GitNexus no longer has a sequential parser: the worker pool (with its
+ * quarantine + respawn/recycle + circuit-breaker resilience) is the SOLE
+ * parse path. These channels used to select an in-process fallback; they are
+ * now hard configuration errors so the operator gets an actionable message
+ * instead of silently parsing through a (deleted) slower path.
+ */
+export class WorkerPoolDisabledError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorkerPoolDisabledError';
+  }
+}
+
 /** Message shapes sent back by worker threads. */
 type WorkerOutgoingMessage =
   | { type: 'progress'; filesProcessed: number }
   | { type: 'warning'; message: string }
   | { type: 'sub-batch-done' }
-  | { type: 'error'; error: string }
+  /**
+   * Worker-side caught error. `error` is the message; `errorStack` carries the
+   * worker thread's stack so the pool can embed a real file:line into its
+   * death / circuit-breaker reason instead of surfacing a bare one-liner (the
+   * #2068 diagnosability gap). `errorStack` is optional so an older worker
+   * build that only sends `error` still validates and degrades to message-only
+   * — and a newer pool reading it just gets no stack.
+   */
+  | { type: 'error'; error: string; errorStack?: string }
   | { type: 'result'; data: unknown }
   /**
    * Authoritative in-flight signal: worker is about to process this file.
@@ -298,6 +445,16 @@ interface WorkerJob<TInput> {
   estimatedBytes: number;
   attempt: number;
   splitDepth: number;
+  /**
+   * Content hash of the parse chunk these items belong to (when the caller
+   * dispatches per content-addressed chunk). Threaded into the worker's
+   * `flush` message so the worker can additionally write a durable,
+   * content-addressed ParsedFile shard for warm-cache reuse. Carried through
+   * every job-derivation site (split/requeue) so a split sub-job still tags
+   * its durable shard with the chunk hash. `undefined` ⇒ no durable write
+   * (tests / no-cache / no storage path).
+   */
+  chunkHash?: string;
   timeoutMs: number;
   /**
    * Running total of timeoutMs across all attempts/splits/respawn-retries
@@ -321,29 +478,23 @@ const SUB_BATCH_SIZE = 1500;
 const SUB_BATCH_MAX_BYTES = 8 * 1024 * 1024;
 
 const DEFAULT_SUB_BATCH_IDLE_TIMEOUT_MS = 30_000;
+/** Largest delay `setTimeout` honours; above it Node fires the timer after 1 ms. */
+const MAX_TIMER_DELAY_MS = 0x7fffffff;
 const DEFAULT_TIMEOUT_RETRIES = 1;
 const DEFAULT_TIMEOUT_BACKOFF_FACTOR = 2;
 const DEFAULT_MAX_RESPAWNS_PER_SLOT = 3;
 const DEFAULT_MAX_CUMULATIVE_TIMEOUT_FACTOR = 5;
 const DEFAULT_CONSECUTIVE_FAILURE_THRESHOLD_FLOOR = 3;
-/**
- * Bounded wait for a replacement worker to emit the `{type:'ready'}`
- * handshake from `parse-worker.ts`. Trusting Node's `online` event alone
- * lets a worker that crashes during top-of-script init slip past pool
- * startup — the pool only notices on the first dispatch's idle timeout
- * (default 30s). 5 seconds is a generous budget for parser + grammar
- * imports; if the worker hasn't reported ready by then, it's almost
- * certainly stuck or crashed and the pool should surface the failure
- * fast rather than wait out the dispatch idle timeout.
- */
-const WORKER_READY_TIMEOUT_MS = 5_000;
+const DEFAULT_WORKER_READY_TIMEOUT_MS = 5_000;
 /**
  * Default upper bound on auto-resolved pool size. Past 16 workers the
  * dominant cost shifts from worker-side parsing to main-thread merge /
  * extraction / structured-clone overhead, and the marginal worker adds
  * memory pressure (tree-sitter state + sub-batch buffer) without much
  * throughput gain. Operators on bigger machines override via
- * `GITNEXUS_WORKER_POOL_SIZE` or `--workers <N>`.
+ * `GITNEXUS_WORKER_POOL_SIZE` or `--workers <N>`; both are deliberate
+ * operator input and bypass the work-proportional sizing in `parse-impl`,
+ * which only bounds the AUTO default.
  */
 const DEFAULT_POOL_SIZE_CAP = 16;
 
@@ -454,6 +605,9 @@ function nonNegativeInteger(value: unknown): number | undefined {
     : undefined;
 }
 
+/** See {@link WorkerPoolOptions.shutdownDrainMs}. */
+const DEFAULT_SHUTDOWN_DRAIN_MS = 30_000;
+
 interface ResolvedWorkerPoolOptions {
   subBatchSize: number;
   subBatchMaxBytes: number;
@@ -463,16 +617,20 @@ interface ResolvedWorkerPoolOptions {
   maxRespawnsPerSlot: number;
   maxCumulativeTimeoutMs: number;
   consecutiveFailureThreshold: number;
+  shutdownDrainMs: number;
+  workerReadyTimeoutMs: number;
 }
 
 export function resolveWorkerPoolOptions(
   options: WorkerPoolOptions = {},
   poolSize?: number,
 ): ResolvedWorkerPoolOptions {
-  const subBatchIdleTimeoutMs =
+  const subBatchIdleTimeoutMs = Math.min(
     positiveInteger(options.subBatchIdleTimeoutMs) ??
-    positiveInteger(process.env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS) ??
-    DEFAULT_SUB_BATCH_IDLE_TIMEOUT_MS;
+      positiveInteger(process.env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS) ??
+      DEFAULT_SUB_BATCH_IDLE_TIMEOUT_MS,
+    MAX_TIMER_DELAY_MS,
+  );
   return {
     subBatchSize: positiveInteger(options.subBatchSize) ?? SUB_BATCH_SIZE,
     subBatchMaxBytes:
@@ -495,6 +653,14 @@ export function resolveWorkerPoolOptions(
       positiveInteger(options.consecutiveFailureThreshold) ??
       positiveInteger(process.env.GITNEXUS_WORKER_CONSECUTIVE_FAILURE_THRESHOLD) ??
       Math.max(DEFAULT_CONSECUTIVE_FAILURE_THRESHOLD_FLOOR, poolSize ?? 0),
+    shutdownDrainMs:
+      nonNegativeInteger(options.shutdownDrainMs) ??
+      nonNegativeInteger(process.env.GITNEXUS_WORKER_SHUTDOWN_DRAIN_MS) ??
+      DEFAULT_SHUTDOWN_DRAIN_MS,
+    workerReadyTimeoutMs:
+      positiveInteger(options.workerReadyTimeoutMs) ??
+      positiveInteger(process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS) ??
+      DEFAULT_WORKER_READY_TIMEOUT_MS,
   };
 }
 
@@ -502,25 +668,24 @@ export function resolveWorkerPoolOptions(
  * The pool size requested via the `GITNEXUS_WORKER_POOL_SIZE` env var, or
  * `undefined` when unset, empty/whitespace, or invalid. Module-internal sizing
  * reader consumed by {@link resolveAutoPoolSize} (the env override) and
- * {@link workerPoolDisabledByEnv} (the sequential-routing gate). Reads only —
+ * {@link workerPoolDisabledByEnv} (the disabled-channel check). Reads only —
  * never mutates `process.env`. Empty/whitespace is treated as *unset* (falls
  * through to the auto formula), not as 0 — an empty assignment (`export
  * GITNEXUS_WORKER_POOL_SIZE=`) is an accident, not a request for zero workers;
  * only a literal `0` disables the pool.
  */
-function envWorkerPoolSize(): number | undefined {
+export function envWorkerPoolSize(): number | undefined {
   const raw = process.env.GITNEXUS_WORKER_POOL_SIZE;
   if (raw === undefined || raw.trim() === '') return undefined;
   return nonNegativeInteger(raw);
 }
 
 /**
- * True when the operator explicitly disabled the worker pool via
- * `GITNEXUS_WORKER_POOL_SIZE=0` — the env-channel equivalent of `--workers 0`.
- * The parse phase's `shouldUseWorkers` gate consults this (only when no
- * explicit `--workers <N>` was passed) to route to sequential parsing instead
- * of constructing a useless size-0 pool that would fail fast on a phantom
- * crash (#1741). An explicit positive `--workers N` always wins.
+ * True when the operator set `GITNEXUS_WORKER_POOL_SIZE=0` — the env-channel
+ * equivalent of `--workers 0`. The parse phase consults this (only when no
+ * explicit `--workers <N>` was passed) and HARD-ERRORS: sequential parsing was
+ * removed, so a disabled pool is an actionable configuration error, not a
+ * silent fallback. An explicit positive `--workers N` always wins.
  */
 export function workerPoolDisabledByEnv(): boolean {
   return envWorkerPoolSize() === 0;
@@ -553,9 +718,19 @@ export function resolveAutoPoolSize(): number {
   // pool cap exists to prevent. Falls back to os.cpus().length on
   // older Node versions. Mirrors `capabilities.ts:85`
   // (`defaultEmbeddingThreads`).
-  const cores =
-    typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
-  return Math.min(DEFAULT_POOL_SIZE_CAP, Math.max(1, cores - 1));
+  return Math.min(DEFAULT_POOL_SIZE_CAP, Math.max(1, resolveHostParallelism() - 1));
+}
+
+/**
+ * Usable parallelism for this process. Prefers `os.availableParallelism` so
+ * cgroup CPU limits are honored, falling back to `os.cpus().length` on older
+ * Node. Exported so callers that size work against the host (rather than
+ * against the pool default) do not re-derive the fallback.
+ */
+export function resolveHostParallelism(): number {
+  return typeof os.availableParallelism === 'function'
+    ? os.availableParallelism()
+    : os.cpus().length;
 }
 
 /**
@@ -596,6 +771,27 @@ function captureWorkerStderr(worker: Worker): void {
   stream.on('error', () => undefined);
 }
 
+/**
+ * Forward a worker's piped stdout to the parent process's stdout, so worker
+ * logs stay visible now that the production factory spawns with
+ * `{ stdout: true }`. Workers with INHERITED stdout have been observed to
+ * crash silently during top-of-script init (exit code 1, nothing on stderr,
+ * roughly half of a concurrently spawned pool) on macOS 26.5 under both
+ * Node 22 and 26; piping stdout eliminates the crash entirely. Piping also
+ * matches the existing stderr handling, so worker output no longer races the
+ * parent's raw fd. No-op when the worker has no `stdout` stream (test
+ * factories).
+ */
+function forwardWorkerStdout(worker: Worker): void {
+  const stream = worker.stdout;
+  if (!stream) return;
+  stream.on('data', (chunk: Buffer | string) => {
+    process.stdout.write(chunk);
+  });
+  // A stdout stream error must never crash the pool.
+  stream.on('error', () => undefined);
+}
+
 /** Captured stderr tail for a worker, trimmed; '' when nothing was captured. */
 function workerStderrTail(worker: Worker): string {
   return workerStderrTails.get(worker)?.text.trim() ?? '';
@@ -608,6 +804,25 @@ function withStderr(worker: Worker, message: string): string {
 }
 
 /**
+ * Build a worker-death reason string that carries the worker-side stack when one
+ * is available (#2068). The stack is appended AFTER the `Worker N error: <msg>`
+ * prefix so every prefix/substring consumer downstream — recoverAndResume →
+ * handleWorkerDeath → the circuit-breaker `WorkerPoolDispatchError` message, and
+ * the tests that regex-match those — keeps working unchanged, while the operator
+ * now gets the real frame instead of a bare one-liner. The stack's first line is
+ * normally the message itself; keeping both is harmless and the indented block
+ * scans cleanly in a log. The stack is capped at WORKER_STDERR_TAIL_LIMIT,
+ * mirroring the sibling stderr-tail bound, so a pathological error type (or a
+ * raised `Error.stackTraceLimit`) can't bloat the death reason. `stack` is
+ * `undefined` for an older worker build (or a thrown non-Error), in which case
+ * the reason is exactly the prior message-only form.
+ */
+function workerErrorReason(workerIndex: number, message: string, stack?: string): string {
+  const base = `Worker ${workerIndex} error: ${message}`;
+  return stack ? `${base}\n  worker stack:\n${stack.slice(0, WORKER_STDERR_TAIL_LIMIT)}` : base;
+}
+
+/**
  * Wait for a freshly-spawned replacement worker to emit the
  * `{type:'ready'}` handshake from `parse-worker.ts` before treating its
  * slot as dispatch-ready. Trusting Node's `online` event alone (which
@@ -616,13 +831,14 @@ function withStderr(worker: Worker, message: string): string {
  * (parser/grammar import failure, missing native binding) slip past
  * pool startup. The pool then only noticed the dead replacement on the
  * first dispatch's idle timeout (default 30s) — a long stall masking
- * an actual crash. This handshake bounds the wait at
- * {@link WORKER_READY_TIMEOUT_MS} and surfaces init failures as
- * `error` / `exit` / `messageerror` events directly. `messageerror` is
- * wired the same way: a V8 deserialization failure during startup is
- * treated as worker death and rejects the readiness promise.
+ * an actual crash. This handshake bounds the wait at `readyTimeoutMs`
+ * (see {@link WorkerPoolOptions.workerReadyTimeoutMs}) and surfaces init
+ * failures as `error` / `exit` / `messageerror` events directly.
+ * `messageerror` is wired the same way: a V8 deserialization failure
+ * during startup is treated as worker death and rejects the readiness
+ * promise.
  */
-function waitForWorkerReady(worker: Worker): Promise<void> {
+function waitForWorkerReady(worker: Worker, readyTimeoutMs: number): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const cleanup = () => {
       clearTimeout(timer);
@@ -675,11 +891,11 @@ function waitForWorkerReady(worker: Worker): Promise<void> {
         new Error(
           withStderr(
             worker,
-            `Replacement worker did not report ready within ${WORKER_READY_TIMEOUT_MS}ms — likely crashed during top-of-script init`,
+            `Replacement worker did not report ready within ${readyTimeoutMs}ms — likely crashed during top-of-script init (slow host? raise GITNEXUS_WORKER_READY_TIMEOUT_MS; repeated on a large repo? likely main-thread memory pressure — see the "Analysis runs out of memory" README section, #2649)`,
           ),
         ),
       );
-    }, WORKER_READY_TIMEOUT_MS);
+    }, readyTimeoutMs);
     worker.on('message', onMessage);
     worker.once('error', onError);
     worker.once('exit', onExit);
@@ -719,14 +935,21 @@ function inFlightExcludePath<TInput>(job: WorkerJob<TInput>, lastProgress: numbe
   return path ? [path] : [];
 }
 
+/**
+ * Cut `items` into bounded jobs. `startIndexOffset` places those jobs on a
+ * shared index space so several groups can be laid out end to end in one
+ * dispatch round and every result still sorts back into global input order.
+ */
 function createJobs<TInput>(
-  items: TInput[],
+  items: readonly TInput[],
   maxItems: number,
   maxBytes: number,
   timeoutMs: number,
+  chunkHash?: string,
+  startIndexOffset = 0,
 ): WorkerJob<TInput>[] {
   const jobs: WorkerJob<TInput>[] = [];
-  let startIndex = 0;
+  let startIndex = startIndexOffset;
   let batch: TInput[] = [];
   let batchBytes = 0;
 
@@ -738,6 +961,7 @@ function createJobs<TInput>(
       estimatedBytes: batchBytes,
       attempt: 0,
       splitDepth: 0,
+      chunkHash,
       timeoutMs,
       cumulativeTimeoutMs: timeoutMs,
     });
@@ -780,7 +1004,60 @@ function createJobs<TInput>(
  *   time spent across all attempts/splits/retries. When the budget is
  *   exhausted, the pool surfaces the in-flight path via `WorkerPoolDispatchError`
  *   instead of letting timeouts compound indefinitely.
+ *
+ * Upstream of these layers, the parse worker self-sanitizes a result that the
+ * structured-clone algorithm can't serialize (#2112) — stripping or dropping
+ * the offending value and reporting the affected paths on the result — so a
+ * single non-cloneable value can't masquerade as a worker death and exhaust a
+ * slot's respawn budget here.
  */
+
+/**
+ * Main-thread stall tracking (#2649). Near the V8 heap limit, multi-second
+ * mark-compact pauses freeze the main thread's message processing, so a
+ * healthy worker's `progress` messages sit unread and the worker LOOKS idle —
+ * the idle-timeout path then splits/retires it, and the respawn storm ends in
+ * "Replacement worker did not report ready". A 250ms unref'd heartbeat
+ * accumulates observed event-loop drift; the idle-timeout handler credits
+ * that stall once per job instead of retiring a worker the main thread
+ * starved. The floor filters scheduler jitter from real stalls.
+ */
+const HEARTBEAT_INTERVAL_MS = 250;
+const HEARTBEAT_STALL_FLOOR_MS = 100;
+/** Fraction of the idle-timeout budget that must be main-thread stall before
+ *  the timeout is credited and re-armed instead of acted on. */
+const STALL_CREDIT_FRACTION = 0.5;
+
+export function startHeartbeatStallTracker(): { read: () => number; stop: () => void } {
+  let totalStallMs = 0;
+  let last = Date.now();
+  const handle = setInterval(() => {
+    const now = Date.now();
+    const drift = now - last - HEARTBEAT_INTERVAL_MS;
+    if (drift > HEARTBEAT_STALL_FLOOR_MS) totalStallMs += drift;
+    last = now;
+  }, HEARTBEAT_INTERVAL_MS);
+  handle.unref?.();
+  return { read: () => totalStallMs, stop: () => clearInterval(handle) };
+}
+
+/**
+ * Per-worker V8 old-generation heap cap in MB (#2649). Without one, worker
+ * isolates inherit an unbounded default and a full pool can inflate process
+ * RSS past physical RAM on large repos. Half of RAM split across the pool,
+ * clamped to [512, 4096] MB — generous for the per-sub-batch working set
+ * (jobs are byte-budgeted), and a worker that does exceed it dies with a
+ * real heap error surfaced by the stderr-tail machinery + the
+ * quarantine/respawn path, instead of silently dragging the host into swap.
+ * `GITNEXUS_WORKER_HEAP_MB` overrides the formula. Exported for unit tests.
+ */
+export function resolveWorkerHeapCapMb(poolSize: number): number {
+  return (
+    positiveInteger(process.env.GITNEXUS_WORKER_HEAP_MB) ??
+    Math.min(4096, Math.max(512, Math.floor(effectiveRamBytes() / (1024 * 1024) / 2 / poolSize)))
+  );
+}
+
 export const createWorkerPool = (
   workerUrl: URL,
   poolSize?: number,
@@ -795,16 +1072,77 @@ export const createWorkerPool = (
 
   const size = poolSize ?? resolveAutoPoolSize();
   const poolOptions = resolveWorkerPoolOptions(options, size);
+  const requireDrain = options?.requireDrain === true;
   // Production factory spawns with `{ stderr: true }` so a worker's crash
   // output is redirected to a `worker.stderr` stream we can tee + capture
   // (see captureWorkerStderr) and attach to readiness-failure messages —
   // instead of the generic "did not report ready" that hid the real cause
   // in #1741. Test factories (workerFactory) are used verbatim.
-  const spawnWorker = options?.workerFactory ?? ((url: URL) => new Worker(url, { stderr: true }));
-  /** Spawn + wire stderr capture in one step (used by all spawn sites). */
+  // Bake the (immutable) ParsedFile store path into the factory closure so it
+  // reaches EVERY spawned worker — including respawns, which reuse this same
+  // factory — via `workerData`, read once at worker init. The `(url) => Worker`
+  // signature is unchanged so the zero-arg test factories keep working.
+  const parsedFileStoreStoragePath = options?.parsedFileStoreStoragePath;
+  const durableParsedFileStoragePath = options?.durableParsedFileStoragePath;
+  // CFG/PDG opt-in (#2081 M1) — carried in workerData alongside the store paths.
+  const pdg = options?.pdg === true;
+  const pdgMaxFunctionLines = options?.pdgMaxFunctionLines;
+  const fileResults = options?.fileResults === true;
+  const workerStoreData =
+    parsedFileStoreStoragePath || durableParsedFileStoragePath || pdg || fileResults
+      ? {
+          parsedFileStoreStoragePath,
+          durableParsedFileStoragePath,
+          pdg,
+          pdgMaxFunctionLines,
+          fileResults,
+        }
+      : undefined;
+  const workerHeapCapMb = options?.heapLimitMb ?? resolveWorkerHeapCapMb(size);
+  if (
+    options?.heapLimitMb !== undefined &&
+    (!Number.isSafeInteger(workerHeapCapMb) || workerHeapCapMb < 512)
+  )
+    throw new Error('Parser worker heap allocation must be a safe integer of at least 512 MiB');
+  // The 512MB per-worker floor exists so a worker can parse anything real,
+  // but on a very small container a large pool of floored workers can still
+  // overcommit total memory (#2649 review). Behavior is unchanged — deaths
+  // are attributed and quarantine converges — but say so up front, with the
+  // two levers, instead of letting the operator discover it from worker OOMs.
+  const poolCommitMb = workerHeapCapMb * size;
+  const effectiveMb = Math.floor(effectiveRamBytes() / (1024 * 1024));
+  if (poolCommitMb > 0.6 * effectiveMb) {
+    logger.warn(
+      { poolSize: size, workerHeapCapMb, effectiveMb },
+      `Worker pool may overcommit memory: ${size} workers × ${workerHeapCapMb}MB heap cap exceeds 60% of the ${effectiveMb}MB available to this process. Reduce GITNEXUS_WORKER_POOL_SIZE or set GITNEXUS_WORKER_HEAP_MB.`,
+    );
+  }
+  // #2649 stall probe: test seam wins; production uses the heartbeat tracker.
+  const stallTracker = options?.stallMsProbe
+    ? { read: options.stallMsProbe, stop: (): void => undefined }
+    : startHeartbeatStallTracker();
+  const workerOptions = {
+    // Pipe stderr for crash reports and stdout for hosts where inheritance breaks startup.
+    stdout: true,
+    stderr: true,
+    workerData: workerStoreData,
+    resourceLimits: {
+      // Deeply nested CFG visitors need more than Node's 4 MiB worker stack.
+      stackSizeMb: 16,
+      maxOldGenerationSizeMb: workerHeapCapMb,
+      // Three 32 MiB semi-spaces fit inside the 128 MiB worker allowance.
+      // Asking V8 for 128 MiB rounds the young generation up to 192 MiB.
+      maxYoungGenerationSizeMb: 96,
+    },
+  };
+  const spawnWorker =
+    options?.workerFactory ??
+    ((url: URL) => spawnWithOwnHeapLimit(() => new Worker(url, workerOptions)));
+  /** Spawn + wire stdio capture/forwarding in one step (used by all spawn sites). */
   const spawnAndCapture = (url: URL): Worker => {
     const worker = spawnWorker(url);
     captureWorkerStderr(worker);
+    forwardWorkerStdout(worker);
     return worker;
   };
   const workers: (Worker | undefined)[] = new Array(size);
@@ -814,8 +1152,18 @@ export const createWorkerPool = (
     reason: string;
     cleanup: () => void;
     terminate: () => Promise<void>;
+    /**
+     * True once the worker has been observed at a JS-visible safe point
+     * (posted a message / messageerror, or died). Until then the worker may
+     * be inside an N-API call, and `worker.terminate()` would abort the
+     * whole process (`Napi::Error` → SIGABRT, #2432).
+     */
+    safeToTerminate: boolean;
+    /** Resolves when `safeToTerminate` flips (or the worker exits/errors). */
+    safePoint: Promise<void>;
   };
   const retiredWorkers = new Set<RetiredWorkerRecord>();
+  const pendingWorkerReleases = new Map<Promise<void>, number>();
   const respawnCount: number[] = new Array(size).fill(0);
   const activeSlots: Set<number> = new Set();
   // Layer 3 (quarantine): tracked via the dedicated `quarantine.ts`
@@ -846,15 +1194,79 @@ export const createWorkerPool = (
   // a terminate during startup aborts pending backoff/retries (#1741).
   let terminated = false;
 
+  /** Resolves `true` when `promise` settles within `ms`, else `false`. The
+   *  timer is unref'd so an expiring drain never holds the process open. */
+  const settledWithin = (promise: Promise<void>, ms: number): Promise<boolean> => {
+    if (ms <= 0) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), ms);
+      timer.unref?.();
+      void promise.then(() => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
+  };
+
   const terminateTrackedWorkers = async (
     liveWorkers: readonly (Worker | undefined)[],
   ): Promise<void> => {
     const retired = Array.from(retiredWorkers);
     await Promise.all([
-      ...liveWorkers.map((worker) => worker?.terminate().catch(() => undefined)),
-      ...retired.map((record) => record.terminate()),
+      ...liveWorkers.map(async (worker, workerIndex) => {
+        if (!worker) return;
+        let completeRelease!: () => void;
+        const termination = new Promise<void>((resolve) => {
+          completeRelease = resolve;
+        });
+        const released = () => {
+          worker.off('exit', released);
+          pendingWorkerReleases.delete(termination);
+          completeRelease();
+        };
+        if (requireDrain) {
+          pendingWorkerReleases.set(termination, workerIndex);
+          worker.once('exit', released);
+        }
+        try {
+          await worker.terminate();
+          released();
+        } catch {
+          // A rejected request does not prove physical exit. Retain ownership
+          // after workers[] is cleared, and release it on the eventual exit.
+          if (!requireDrain) released();
+          else worker.unref?.();
+        }
+      }),
+      ...retired.map(async (record) => {
+        // #2432: a retired worker that has not reached a JS-visible safe
+        // point may be inside an N-API call — terminating it aborts the
+        // WHOLE process (`Napi::Error` → std::terminate → SIGABRT). Drain:
+        // wait (bounded) for its safe point; on expiry leave it running —
+        // it is unref'd and its at-safe-point terminate listener stays
+        // armed — and log which file wedged it.
+        if (!record.safeToTerminate) {
+          const drained = await settledWithin(record.safePoint, poolOptions.shutdownDrainMs);
+          if (!drained) {
+            logger.warn(
+              {
+                workerIndex: record.workerIndex,
+                reason: record.reason,
+                drainMs: poolOptions.shutdownDrainMs,
+              },
+              `Worker ${record.workerIndex} is still inside native code after the ` +
+                `${poolOptions.shutdownDrainMs}ms shutdown drain; leaving it un-terminated ` +
+                `to avoid a native abort (#2432). It will be terminated at its next safe point.`,
+            );
+            return;
+          }
+        }
+        await record.terminate();
+      }),
     ]);
-    retiredWorkers.clear();
+    // Undrained records stay tracked so a repeated shutdown call can retry
+    // their (now possibly safe) terminate; record.terminate() removes each
+    // drained record via its cleanup.
   };
 
   for (let i = 0; i < size; i++) {
@@ -907,7 +1319,7 @@ export const createWorkerPool = (
       const worker = workers[i];
       if (!worker) return; // terminated mid-startup
       try {
-        await waitForWorkerReady(worker);
+        await waitForWorkerReady(worker, poolOptions.workerReadyTimeoutMs);
         anyWorkerReachedReady = true;
         return; // ready — slot stays in activeSlots
       } catch (err) {
@@ -963,12 +1375,46 @@ export const createWorkerPool = (
     workers.map((_, i) => bringSlotReady(i)),
   ).then(() => undefined);
 
-  const dispatch = async <TInput, TResult>(
-    items: TInput[],
+  /**
+   * Guards the one-dispatch-at-a-time contract. The dispatch machinery keeps
+   * its jobs/busy-slot/in-flight state per call, so two concurrent dispatches
+   * hand the same slots out twice: both stall, and the failure surfaces only
+   * when every worker hits its idle timeout (10s+ of a wedged pool with no
+   * indication of the cause). Fail loudly at the call instead.
+   */
+  let dispatchInFlight = false;
+
+  /**
+   * Claim the pool synchronously, then run the dispatch. The claim CANNOT be
+   * taken inside `dispatchGroupsInner`: its first statement awaits the
+   * readiness gate, so two calls made in the same tick would both get past the
+   * check before either set the flag.
+   */
+  const dispatchGroups = <TInput, TResult>(
+    groups: readonly DispatchGroup<TInput>[],
     onProgress?: (filesProcessed: number) => void,
-  ): Promise<TResult[]> => {
+  ): Promise<TResult[][]> => {
+    if (dispatchInFlight) {
+      return Promise.reject(
+        new WorkerPoolDispatchError(
+          'Worker pool dispatch is already in flight. `dispatch`/`dispatchGroups` is not ' +
+            'reentrant — await the previous call before starting another on the same pool.',
+          [],
+        ),
+      );
+    }
+    dispatchInFlight = true;
+    return dispatchGroupsInner<TInput, TResult>(groups, onProgress).finally(() => {
+      dispatchInFlight = false;
+    });
+  };
+
+  const dispatchGroupsInner = async <TInput, TResult>(
+    groups: readonly DispatchGroup<TInput>[],
+    onProgress?: (filesProcessed: number) => void,
+  ): Promise<TResult[][]> => {
     // Await the initial-spawn readiness gate (F13). On first dispatch
-    // this blocks for up to WORKER_READY_TIMEOUT_MS while every initial
+    // this blocks for up to poolOptions.workerReadyTimeoutMs while every initial
     // worker's `{type:'ready'}` handshake is checked; on subsequent
     // dispatches the promise is already settled and resolves
     // synchronously. Slots whose initial worker crashed in top-of-
@@ -984,7 +1430,8 @@ export const createWorkerPool = (
         [],
       );
     }
-    if (items.length === 0) return [];
+    const emptyPerGroup = (): TResult[][] => groups.map(() => []);
+    if (groups.every((group) => group.items.length === 0)) return emptyPerGroup();
     if (activeSlots.size === 0) {
       const detail =
         initialReadinessFailures.length > 0
@@ -1007,22 +1454,56 @@ export const createWorkerPool = (
     // Layer 3: filter out quarantined paths so a known-bad file never reaches
     // a worker again this pool lifetime. The caller queries
     // `getQuarantinedPaths` after dispatch to route filtered items.
-    const dispatchableItems: TInput[] = [];
-    for (const item of items) {
-      const path = itemPath(item);
-      if (path !== undefined && quarantine.has(path)) continue;
-      dispatchableItems.push(item);
-    }
-    if (dispatchableItems.length === 0) return [];
-
-    const jobs = createJobs(
-      dispatchableItems,
-      poolOptions.subBatchSize,
-      poolOptions.subBatchMaxBytes,
-      poolOptions.subBatchIdleTimeoutMs,
+    // Quarantine is empty on every run that has not had a worker die, so the
+    // filter below would be an identity copy of every group's items. Skip it.
+    const dispatchableGroups =
+      quarantine.size === 0
+        ? groups
+        : groups.map((group) => {
+            const items: TInput[] = [];
+            for (const item of group.items) {
+              const path = itemPath(item);
+              if (path !== undefined && quarantine.has(path)) continue;
+              items.push(item);
+            }
+            return { items, chunkHash: group.chunkHash };
+          });
+    const dispatchableCount = dispatchableGroups.reduce(
+      (sum, group) => sum + group.items.length,
+      0,
     );
+    if (dispatchableCount === 0) return emptyPerGroup();
 
-    return new Promise<TResult[]>((resolve, reject) => {
+    // Stable cache packs can be much smaller than either job ceiling. Split
+    // those packs across the live slots too, otherwise each serial dispatch
+    // feeds only one worker. Keep both configured ceilings as upper bounds.
+    const maxItemsPerJob = Math.min(
+      poolOptions.subBatchSize,
+      Math.max(1, Math.floor(dispatchableCount / activeSlots.size)),
+    );
+    // Lay the groups end to end on one index space and cut jobs at every group
+    // boundary. A job therefore belongs to exactly one group, which is what
+    // lets a result be attributed back to the parse-cache chunk that owns it
+    // (and what keeps `chunkHash` a per-job constant through splits/requeues).
+    const jobs: WorkerJob<TInput>[] = [];
+    const groupEnds: number[] = [];
+    let groupStart = 0;
+    for (const group of dispatchableGroups) {
+      for (const job of createJobs(
+        group.items,
+        maxItemsPerJob,
+        poolOptions.subBatchMaxBytes,
+        poolOptions.subBatchIdleTimeoutMs,
+        group.chunkHash,
+        groupStart,
+      )) {
+        jobs.push(job);
+      }
+      groupStart += group.items.length;
+      groupEnds.push(groupStart);
+    }
+
+    return await new Promise<TResult[][]>((resolve, reject) => {
       const results: WorkerJobResult<TResult>[] = [];
       const inFlightProgress = new Array(size).fill(0);
       // Tracks which slots are currently mid-job so the "wake idle slots"
@@ -1050,10 +1531,7 @@ export const createWorkerPool = (
       const reportProgress = () => {
         if (!onProgress) return;
         const inFlight = inFlightProgress.reduce((sum, value) => sum + value, 0);
-        const next = Math.min(
-          dispatchableItems.length,
-          Math.max(maxReported, completedFiles + inFlight),
-        );
+        const next = Math.min(dispatchableCount, Math.max(maxReported, completedFiles + inFlight));
         if (next === maxReported) return;
         maxReported = next;
         onProgress(next);
@@ -1067,7 +1545,20 @@ export const createWorkerPool = (
         reason: string,
       ): void => {
         let cleaned = false;
-        let terminateStarted = false;
+        let termination: Promise<void> | undefined;
+        let resolveSafePoint!: () => void;
+        const safePoint = new Promise<void>((resolve) => {
+          resolveSafePoint = resolve;
+        });
+
+        // A message/messageerror proves the worker is executing JS again; an
+        // exit/error means native execution has stopped. Either way `worker.terminate()`
+        // can no longer land mid-N-API call (#2432), so shutdown's drain may
+        // stop waiting.
+        function markSafeToTerminate() {
+          record.safeToTerminate = true;
+          resolveSafePoint();
+        }
 
         function cleanupRetired() {
           if (cleaned) return;
@@ -1079,14 +1570,18 @@ export const createWorkerPool = (
           retiredWorkers.delete(record);
         }
 
-        async function terminateRetired() {
-          if (terminateStarted) return;
-          terminateStarted = true;
-          cleanupRetired();
-          await worker.terminate().catch(() => undefined);
+        function terminateRetired(): Promise<void> {
+          termination ??= worker.terminate().then(
+            () => cleanupRetired(),
+            () => {
+              if (!requireDrain) cleanupRetired();
+            },
+          );
+          return termination;
         }
 
         function terminateWhenBackInJs() {
+          markSafeToTerminate();
           void terminateRetired();
         }
 
@@ -1098,8 +1593,16 @@ export const createWorkerPool = (
           }
         }
 
-        const onRetiredError = () => cleanupRetired();
-        const onRetiredExit = () => cleanupRetired();
+        const onRetiredError = () => {
+          markSafeToTerminate();
+          // The error event precedes physical exit. Keep the reservation and
+          // exit listener if termination subsequently rejects or stalls.
+          if (!requireDrain) cleanupRetired();
+        };
+        const onRetiredExit = () => {
+          markSafeToTerminate();
+          cleanupRetired();
+        };
         const onRetiredMessageError = () => terminateWhenBackInJs();
         const record: RetiredWorkerRecord = {
           worker,
@@ -1107,6 +1610,8 @@ export const createWorkerPool = (
           reason,
           cleanup: cleanupRetired,
           terminate: terminateRetired,
+          safeToTerminate: false,
+          safePoint,
         };
         retiredWorkers.add(record);
         worker.on('message', onRetiredMessage);
@@ -1132,7 +1637,33 @@ export const createWorkerPool = (
           retireWorkerAfterTimeout(existing, workerIndex, reason);
           return;
         }
-        await existing.terminate().catch(() => undefined);
+        // Recovery must settle before dispatch returns, but a failed thread
+        // may never acknowledge termination. Bound that wait as in shutdown.
+        let completeRelease!: () => void;
+        const termination = new Promise<void>((resolve) => {
+          completeRelease = resolve;
+        });
+        const released = () => {
+          existing.off('exit', released);
+          pendingWorkerReleases.delete(termination);
+          completeRelease();
+        };
+        if (requireDrain) {
+          pendingWorkerReleases.set(termination, workerIndex);
+          // A rejected terminate request is not proof of release. An eventual
+          // physical exit is, even when the termination promise rejected.
+          existing.once('exit', released);
+        }
+        void existing.terminate().then(released, () => {
+          if (!requireDrain) released();
+        });
+        if (!(await settledWithin(termination, poolOptions.shutdownDrainMs))) {
+          existing.unref?.();
+          logger.warn(
+            { workerIndex, drainMs: poolOptions.shutdownDrainMs, reason },
+            `Worker ${workerIndex} did not finish terminating within the shutdown drain; continuing recovery.`,
+          );
+        }
       };
 
       const replaceWorker = async (
@@ -1142,9 +1673,25 @@ export const createWorkerPool = (
       ): Promise<boolean> => {
         await removeWorkerFromSlot(workerIndex, mode, reason);
         if (stopped) return false;
+        if (requireDrain) {
+          // A timeout retires a native-active worker without killing it. Its
+          // slot remains reserved until both the safe point and native exit.
+          for (const record of retiredWorkers) {
+            if (record.workerIndex !== workerIndex) continue;
+            if (
+              !record.safeToTerminate &&
+              !(await settledWithin(record.safePoint, poolOptions.shutdownDrainMs))
+            )
+              return false;
+            if (!(await settledWithin(record.terminate(), poolOptions.shutdownDrainMs)))
+              return false;
+            if (retiredWorkers.has(record)) return false;
+          }
+          if ([...pendingWorkerReleases.values()].includes(workerIndex) || stopped) return false;
+        }
         const replacement = spawnAndCapture(workerUrl);
         try {
-          await waitForWorkerReady(replacement);
+          await waitForWorkerReady(replacement, poolOptions.workerReadyTimeoutMs);
         } catch (err) {
           await replacement.terminate().catch(() => undefined);
           logger.warn(
@@ -1184,8 +1731,23 @@ export const createWorkerPool = (
         reject(err);
         const liveWorkers = workers.slice();
         for (let i = 0; i < workers.length; i++) workers[i] = undefined;
+        // #2432: a live worker with a job in flight may be inside an N-API
+        // call — direct terminate risks the same native abort as the retired
+        // case. Route busy workers through the retire path (terminate at
+        // their next JS-visible safe point); idle workers are parked in the
+        // JS event loop and terminate safely right away.
+        const idleWorkers: (Worker | undefined)[] = [];
+        for (let i = 0; i < liveWorkers.length; i++) {
+          const worker = liveWorkers[i];
+          if (worker === undefined) continue;
+          if (busySlots.has(i)) {
+            retireWorkerAfterTimeout(worker, i, 'circuit breaker tripped with job in flight');
+          } else {
+            idleWorkers.push(worker);
+          }
+        }
         activeSlots.clear();
-        void terminateTrackedWorkers(liveWorkers);
+        void terminateTrackedWorkers(idleWorkers);
       };
 
       const maybeDone = () => {
@@ -1193,9 +1755,19 @@ export const createWorkerPool = (
         if (jobs.length === 0 && activeWorkers === 0) {
           stopped = true;
           results.sort((a, b) => a.startIndex - b.startIndex);
-          if (onProgress && maxReported < dispatchableItems.length)
-            onProgress(dispatchableItems.length);
-          resolve(results.map((result) => result.data));
+          if (onProgress && maxReported < dispatchableCount) onProgress(dispatchableCount);
+          // Partition back per group. Job (and split sub-job) start indices
+          // stay inside their group's span, so a single forward walk over the
+          // sorted results assigns every result to exactly one group.
+          const perGroup: TResult[][] = groupEnds.map(() => []);
+          let groupIdx = 0;
+          for (const result of results) {
+            while (groupIdx < groupEnds.length - 1 && result.startIndex >= groupEnds[groupIdx]) {
+              groupIdx++;
+            }
+            perGroup[groupIdx].push(result.data);
+          }
+          resolve(perGroup);
         }
       };
 
@@ -1262,6 +1834,7 @@ export const createWorkerPool = (
           estimatedBytes: filtered.reduce((sum, item) => sum + estimateItemBytes(item), 0),
           attempt: job.attempt,
           splitDepth: job.splitDepth,
+          chunkHash: job.chunkHash,
           timeoutMs: job.timeoutMs,
           cumulativeTimeoutMs: job.cumulativeTimeoutMs,
         });
@@ -1355,7 +1928,10 @@ export const createWorkerPool = (
         lastProgress: number,
         inFlightPath: string | undefined,
       ): TimeoutDecision => {
-        const nextTimeout = Math.ceil(job.timeoutMs * poolOptions.timeoutBackoffFactor);
+        const nextTimeout = Math.min(
+          Math.ceil(job.timeoutMs * poolOptions.timeoutBackoffFactor),
+          MAX_TIMER_DELAY_MS,
+        );
         const nextCumulative = job.cumulativeTimeoutMs + nextTimeout;
 
         // Layer 5: respect the per-job cumulative timeout budget. Once
@@ -1398,6 +1974,7 @@ export const createWorkerPool = (
             estimatedBytes: firstItems.reduce((sum, item) => sum + estimateItemBytes(item), 0),
             attempt: job.attempt,
             splitDepth: job.splitDepth + 1,
+            chunkHash: job.chunkHash,
             timeoutMs: nextTimeout,
             cumulativeTimeoutMs: nextCumulative,
           };
@@ -1407,6 +1984,7 @@ export const createWorkerPool = (
             estimatedBytes: secondItems.reduce((sum, item) => sum + estimateItemBytes(item), 0),
             attempt: job.attempt,
             splitDepth: job.splitDepth + 1,
+            chunkHash: job.chunkHash,
             timeoutMs: nextTimeout,
             cumulativeTimeoutMs: nextCumulative,
           };
@@ -1556,11 +2134,13 @@ export const createWorkerPool = (
         // (`error`, `exit`, msg-channel error). Bridges the per-job teardown
         // into the pool-level handleWorkerDeath recovery + breaker logic.
         const recoverAndResume = async (reason: string, excludePaths: readonly string[]) => {
-          activeWorkers--;
           busySlots.delete(workerIndex);
           inFlightProgress[workerIndex] = 0;
           requeueRemainder(job, excludePaths);
+          // Keep recovery in flight so another slot finishing cannot settle
+          // this dispatch before the replacement is ready for the next one.
           await handleWorkerDeath(workerIndex, reason, excludePaths);
+          activeWorkers--;
           if (stopped) return;
           // Slot may have been dropped or respawned. Kick the current slot
           // if still active, then wake any other idle live slots so the
@@ -1574,10 +2154,28 @@ export const createWorkerPool = (
           maybeDone();
         };
 
+        let stallCreditUsed = false;
+        let stallAtArm = 0;
         const resetIdleTimer = () => {
           if (idleTimer) clearTimeout(idleTimer);
+          stallAtArm = stallTracker.read();
           idleTimer = setTimeout(() => {
             if (!settled) {
+              // #2649: when at least STALL_CREDIT_FRACTION of the timeout
+              // window was main-thread stall (GC pressure near the heap
+              // limit), the worker's progress messages were starved, not
+              // absent — credit the stall once per job and re-arm instead
+              // of splitting/retiring a healthy worker.
+              const stallMs = stallTracker.read() - stallAtArm;
+              if (!stallCreditUsed && stallMs >= job.timeoutMs * STALL_CREDIT_FRACTION) {
+                stallCreditUsed = true;
+                logger.warn(
+                  { workerIndex, stallMs: Math.round(stallMs), timeoutMs: job.timeoutMs },
+                  `Worker ${workerIndex} idle timeout overlapped a main-thread stall (GC pressure); re-arming once instead of retiring.`,
+                );
+                resetIdleTimer();
+                return;
+              }
               settled = true;
               cleanup();
               inFlightProgress[workerIndex] = 0;
@@ -1589,7 +2187,6 @@ export const createWorkerPool = (
                 // is respawned (or dropped) and can dispatch the next
                 // job deterministically.
                 void (async () => {
-                  activeWorkers--;
                   busySlots.delete(workerIndex);
                   requeueRemainder(job, decision.excludePaths);
                   await handleWorkerDeath(
@@ -1598,6 +2195,7 @@ export const createWorkerPool = (
                     decision.excludePaths,
                     'retire',
                   );
+                  activeWorkers--;
                   if (stopped) return;
                   if (activeSlots.has(workerIndex)) runWorker(workerIndex);
                   wakeIdleSlots();
@@ -1717,14 +2315,19 @@ export const createWorkerPool = (
           if (slotGenerations[workerIndex] !== slotGen) return;
           if (settled || stopped) return;
           // Native postMessage delivers POJO directly via Node's
-          // structured clone. V8 deserialization failures (malformed
-          // frame, non-cloneable value) surface as a `messageerror`
-          // event handled below — they never reach this handler. The
-          // only thing we need to guard for here is a worker that
-          // sends a message without a `type` discriminant (a bug in
-          // the worker, not a wire-format issue): without the guard
-          // `null.type` would throw a TypeError out of the
-          // EventEmitter listener → uncaughtException on the main
+          // structured clone. Two distinct clone failure modes exist,
+          // and NEITHER reaches this handler: (1) a SENDER-side
+          // non-cloneable value (a function/symbol that leaked into the
+          // result) throws a synchronous `DataCloneError` on the
+          // worker's own postMessage — the parse worker self-sanitizes
+          // such results before delivery (#2112) and falls back to a
+          // primitive-only `{type:'error'}` if it still can't serialize;
+          // (2) a RECEIVER-side deserialization failure surfaces as a
+          // `messageerror` event handled below. The only thing THIS
+          // handler guards is a worker that sends a message without a
+          // `type` discriminant (a worker bug, not a wire-format issue):
+          // without the guard `null.type` would throw a TypeError out of
+          // the EventEmitter listener → uncaughtException on the main
           // thread.
           const msg = raw as WorkerOutgoingMessage;
           if (msg === null || typeof msg !== 'object' || typeof msg.type !== 'string') {
@@ -1752,12 +2355,15 @@ export const createWorkerPool = (
           } else if (msg.type === 'sub-batch-done') {
             waitingForFlush = true;
             resetIdleTimer();
-            worker.postMessage({ type: 'flush' });
+            // Carry the chunk hash on the flush so the worker can write a
+            // durable, content-addressed ParsedFile shard (warm-cache reuse)
+            // at the flush boundary where `accumulated.parsedFiles` is complete.
+            worker.postMessage({ type: 'flush', chunkHash: job.chunkHash });
           } else if (msg.type === 'error') {
             settled = true;
             cleanup();
             void recoverAndResume(
-              `Worker ${workerIndex} error: ${msg.error}`,
+              workerErrorReason(workerIndex, msg.error, msg.errorStack),
               resolveExcludePaths(),
             );
           } else if (msg.type === 'result') {
@@ -1802,10 +2408,27 @@ export const createWorkerPool = (
           if (!settled) {
             settled = true;
             cleanup();
-            void recoverAndResume(
-              `Worker ${workerIndex} error: ${err.message}`,
-              resolveExcludePaths(),
-            );
+            // The Node 'error' event fires on an UNCAUGHT worker throw (one that
+            // escaped the worker's own try/catch, or an async rejection). Unlike
+            // the `{type:'error'}` message, the event delivers a real Error whose
+            // `.stack` is the worker-side frame — carry it so the surfaced reason
+            // points at the actual failure site, not just `err.message` (#2068).
+            // A worker dying on ITS OWN heap cap (#2649) must be attributable to
+            // that cap, not read as generic quarantine noise — name the cap and
+            // its override so an oversized-but-legitimate file (e.g. under a
+            // raised GITNEXUS_MAX_FILE_SIZE) is a one-env-var fix.
+            // The 'error' event does not guarantee a well-formed Error: the
+            // structured-clone failure path can deliver a value with no
+            // `message` — guard every property access or the handler itself
+            // throws and the pool hangs instead of recovering.
+            const isWorkerHeapOom =
+              (err as NodeJS.ErrnoException | undefined)?.code === 'ERR_WORKER_OUT_OF_MEMORY' ||
+              (typeof err?.message === 'string' &&
+                err.message.includes('ERR_WORKER_OUT_OF_MEMORY'));
+            const reason = isWorkerHeapOom
+              ? `${workerErrorReason(workerIndex, err.message, err.stack)} (worker hit its ${workerHeapCapMb}MB heap cap — raise with GITNEXUS_WORKER_HEAP_MB)`
+              : workerErrorReason(workerIndex, err.message, err.stack);
+            void recoverAndResume(reason, resolveExcludePaths());
           }
         };
 
@@ -1824,12 +2447,15 @@ export const createWorkerPool = (
           }
         };
 
-        // `messageerror` fires when V8 fails to deserialize a postMessage
-        // payload (e.g., the worker tries to send a non-cloneable value
-        // back, or structured-clone hits an unsupported shape). The worker
-        // stays ALIVE but the message is lost — without this handler the
-        // pool would sit on the dropped message until the idle timeout
-        // expires. Treat it as worker death so the resilience layers fire:
+        // `messageerror` fires when V8 fails to DESERIALIZE a postMessage
+        // payload on THIS (receiver) side — a value that serialized on the
+        // worker but can't be reconstructed here. (A non-cloneable value on
+        // the SENDER side instead throws a synchronous DataCloneError on the
+        // worker's own postMessage; that path is caught and sanitized
+        // worker-side (#2112) and never arrives here.) The worker stays ALIVE
+        // but the message is lost — without this handler the pool would sit on
+        // the dropped message until the idle timeout expires. Treat it as
+        // worker death so the resilience layers fire:
         // requeue the remainder via `recoverAndResume`, attribute the
         // in-flight file from the `starting-file` signal (if observed),
         // and let the per-slot respawn budget and circuit breaker decide
@@ -1869,6 +2495,7 @@ export const createWorkerPool = (
 
   const terminate = async (): Promise<void> => {
     terminated = true;
+    stallTracker.stop();
     // Cancel any in-flight startup backoff so its ref'd timer doesn't keep the
     // event loop alive after terminate; each cancel resolves the awaiting sleep
     // and the slot loop then sees `terminated` and gives up (#1741).
@@ -1882,10 +2509,26 @@ export const createWorkerPool = (
     await terminateTrackedWorkers(workers);
     workers.length = 0;
     activeSlots.clear();
+    if (requireDrain && (retiredWorkers.size > 0 || pendingWorkerReleases.size > 0))
+      throw new Error(
+        'Parser workers have not released their native resource reservation; refusing to start another analysis phase. ' +
+          `Suspect files: ${quarantine.snapshot().slice(0, 5).join(', ') || 'see the last parser progress message'}. ` +
+          'Workers will exit at their next safe point. Exclude a repeatedly stuck file with .gitnexusignore and retry; do not kill a native worker thread.',
+      );
+  };
+
+  const dispatch = async <TInput, TResult>(
+    items: TInput[],
+    onProgress?: (filesProcessed: number) => void,
+    chunkHash?: string,
+  ): Promise<TResult[]> => {
+    const [result] = await dispatchGroups<TInput, TResult>([{ items, chunkHash }], onProgress);
+    return result ?? [];
   };
 
   return {
     dispatch,
+    dispatchGroups,
     terminate,
     size,
     getQuarantinedPaths: () => quarantine.snapshot(),

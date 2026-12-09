@@ -1,17 +1,24 @@
 /**
  * Rust: trait implementations + ambiguous module import disambiguation
  */
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import path from 'path';
+import fs from 'node:fs';
+import os from 'node:os';
 import {
   FIXTURES,
   CROSS_FILE_FIXTURES,
   getRelationships,
   getNodesByLabel,
   getNodesByLabelFull,
+  getResolutionOutcomes,
+  findDanglingEdges,
   edgeSet,
   runPipelineFromRepo,
+  useFixture,
+  writeFixtureRepo,
   type PipelineResult,
+  type RelEdge,
 } from './helpers.js';
 
 // ---------------------------------------------------------------------------
@@ -44,15 +51,26 @@ describe('Rust trait implementation resolution', () => {
     expect(extends_.length).toBe(0);
   });
 
-  it('resolves exactly 1 IMPORTS edge: main.rs → button.rs', () => {
+  it('resolves imports through the declared trait and implementation modules', () => {
     const imports = getRelationships(result, 'IMPORTS');
-    expect(imports.length).toBe(1);
-    expect(imports[0].source).toBe('main.rs');
-    expect(imports[0].target).toBe('button.rs');
+    expect(imports.map((edge) => `${edge.sourceFilePath} → ${edge.targetFilePath}`).sort()).toEqual(
+      [
+        'src/impls/button.rs → src/traits/mod.rs',
+        'src/main.rs → src/impls/button.rs',
+        'src/traits/mod.rs → src/traits/clickable.rs',
+        'src/traits/mod.rs → src/traits/drawable.rs',
+      ],
+    );
   });
 
-  it('detects 2 modules and functions (trait signatures + impls)', () => {
-    expect(getNodesByLabel(result, 'Module')).toEqual(['impls', 'traits']);
+  it('detects 5 modules and functions (trait signatures + impls)', () => {
+    expect(getNodesByLabel(result, 'Module')).toEqual([
+      'button',
+      'clickable',
+      'drawable',
+      'impls',
+      'traits',
+    ]);
     const fns = getNodesByLabel(result, 'Function');
     // With function_signature_item captured, trait abstract methods AND their
     // concrete impls both appear (distinct qualified IDs, same name)
@@ -72,6 +90,98 @@ describe('Rust trait implementation resolution', () => {
       expect(target).toBeDefined();
       expect(target!.label).not.toBe('Property');
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cross-module collision (#1951 review): two `struct User` in separate modules,
+// each `impl Drawable`. The legacy global last-write-wins simple-name index
+// collapsed both impl sites onto ONE `User`, sourcing one (or both) edges from
+// the wrong module's struct. Scope-aware resolution sources each edge from the
+// `User` defined in that impl's own module, so BOTH edges are present and
+// correctly sourced.
+// ---------------------------------------------------------------------------
+
+describe('Rust cross-module trait-impl collision resolution (#1951)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'rust-cross-module-collision'),
+      () => {},
+    );
+  }, 60000);
+
+  it('detects 2 User structs in separate modules and 1 Drawable trait', () => {
+    const structs: string[] = [];
+    result.graph.forEachNode((n) => {
+      if (n.label === 'Struct') structs.push(`${n.properties.name}@${n.properties.filePath}`);
+    });
+    const users = structs.filter((s) => s.startsWith('User@')).sort();
+    expect(users).toEqual(['User@src/a.rs', 'User@src/b.rs']);
+    expect(getNodesByLabel(result, 'Trait')).toEqual(['Drawable']);
+  });
+
+  it('emits one IMPLEMENTS edge per module, each sourced from its OWN User', () => {
+    const implements_ = getRelationships(result, 'IMPLEMENTS');
+    expect(implements_.length).toBe(2);
+    expect(edgeSet(implements_)).toEqual(['User → Drawable', 'User → Drawable']);
+    // The fix: each edge sources from the User in its own module — not a single
+    // last-write-wins struct. Before the fix, both edges collapsed onto one file.
+    const sourceFiles = implements_.map((e) => e.sourceFilePath).sort();
+    expect(sourceFiles).toEqual(['src/a.rs', 'src/b.rs']);
+    for (const edge of implements_) {
+      expect(edge.rel.reason).toBe('trait-impl');
+      expect(edge.targetFilePath).toBe('src/traits.rs');
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Qualified/scoped trait paths (#1956 tri-review U1): `impl crate::traits::Foo
+// for S` and `impl crate::traits::Wrapped<T> for S`. The base is a
+// `scoped_type_identifier` (or a generic_type wrapping one). The synth
+// (rust/captures.ts `bareTypeIdentifier`) resolves it by its trailing bare name
+// (KTD-1). The traits are unique, so resolution is unambiguous. (Ambiguous
+// scoped bases reuse the same refuse-on-ambiguity path as bare names, already
+// covered by rust-cross-module-collision / rust-ambiguous; that path is
+// intentionally not added to this fixture.) Scope-resolution owns these edges
+// since #942.
+// ---------------------------------------------------------------------------
+
+describe('Rust qualified/scoped trait-impl resolution (#1956 U1)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-qualified-trait'), () => {});
+  }, 60000);
+
+  it('detects the structs and traits', () => {
+    expect(getNodesByLabel(result, 'Struct')).toEqual(['Gadget', 'Widget']);
+    expect(getNodesByLabel(result, 'Trait')).toEqual(['Drawable', 'Wrapped']);
+  });
+
+  it('emits IMPLEMENTS edges for qualified and qualified-generic trait paths', () => {
+    const implements_ = getRelationships(result, 'IMPLEMENTS');
+    // `impl crate::traits::Drawable for Widget` (scoped) and
+    // `impl crate::traits::Wrapped<u32> for Gadget` (generic-of-scoped) both
+    // resolve by their trailing bare name.
+    expect(edgeSet(implements_)).toEqual(['Gadget → Wrapped', 'Widget → Drawable']);
+    for (const edge of implements_) {
+      expect(edge.rel.reason).toBe('trait-impl');
+    }
+  });
+
+  it('sources each edge from its struct file and targets the trait module', () => {
+    const implements_ = getRelationships(result, 'IMPLEMENTS');
+    for (const edge of implements_) {
+      expect(edge.sourceFilePath).toBe('src/widget.rs');
+      expect(edge.targetFilePath).toBe('src/traits.rs');
+    }
+  });
+
+  it('does not emit EXTENDS edges (Rust trait impls are IMPLEMENTS)', () => {
+    expect(getRelationships(result, 'EXTENDS').length).toBe(0);
   });
 });
 
@@ -98,17 +208,28 @@ describe('Rust ambiguous symbol resolution', () => {
   });
 
   it('import resolves to src/models/mod.rs (not src/other/mod.rs)', () => {
-    const imports = getRelationships(result, 'IMPORTS');
-    const modelsImport = imports.find((e) => e.targetFilePath.includes('models'));
-    expect(modelsImport).toBeDefined();
-    expect(modelsImport!.targetFilePath).toBe('src/models/mod.rs');
+    const imports = getRelationships(result, 'IMPORTS').filter(
+      (edge) => edge.sourceFilePath === 'src/services/mod.rs',
+    );
+    expect(imports.map((edge) => edge.targetFilePath)).toEqual(['src/models/mod.rs']);
   });
 
-  it('no import edge to src/other/', () => {
-    const imports = getRelationships(result, 'IMPORTS');
+  it('no services import edge to src/other/', () => {
+    const imports = getRelationships(result, 'IMPORTS').filter(
+      (edge) => edge.sourceFilePath === 'src/services/mod.rs',
+    );
     for (const imp of imports) {
       expect(imp.targetFilePath).not.toMatch(/src\/other\//);
     }
+  });
+
+  it('types h from services::create_handler() as the imported models::Handler (#3498)', () => {
+    const calls = getRelationships(result, 'CALLS').filter(
+      (edge) => edge.source === 'main' && edge.target === 'handle',
+    );
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual([
+      'Function:src/models/handler.rs:Handler.handle#0',
+    ]);
   });
 });
 
@@ -1387,6 +1508,160 @@ describe('Field type resolution (Rust)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Smart-pointer and borrowed struct fields as call receivers (#3498)
+//
+// The struct-field normalizer cut everything from the first `<`, so a
+// `Box<User>` field was typed `Box` and `self.repo.save()` bound nothing. It
+// also stripped `&` but not a lifetime, so `&'a User` came out as `'a User`.
+// Box, Rc and Arc auto-deref on a method call, so they now unwrap to their
+// argument. RefCell, Cell, Mutex, RwLock, Option and Vec need `.borrow()`,
+// `.get()`, `.lock()`, `.read()`, a match or an index first, so a direct call
+// on them must still bind nothing. `Address` and `User` both declare `save`,
+// so a by-name fallback cannot pass the positive rows.
+// ---------------------------------------------------------------------------
+
+describe('Rust smart-pointer field receivers (#3498)', () => {
+  let result: PipelineResult;
+  let root: string;
+
+  beforeAll(async () => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-rust-pointer-fields-'));
+    writeFixtureRepo(root, {
+      'address.rs': `pub struct Address;
+
+impl Address {
+    pub fn save(&self) {}
+}
+`,
+      'user.rs': `pub struct User;
+
+impl User {
+    pub fn save(&self) {}
+}
+`,
+      'saver.rs': `pub trait Saver {
+    fn persist(&self);
+}
+`,
+      'main.rs': `mod address;
+mod saver;
+mod user;
+use saver::Saver;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, RwLock};
+use user::User;
+
+struct Holder<'a> {
+    boxed: Box<User>,
+    rc: Rc<User>,
+    arc: Arc<User>,
+    qualified_rc: std::rc::Rc<User>,
+    nested: Rc<Box<User>>,
+    borrowed: &'a User,
+    borrowed_mut: &'a mut User,
+    dyn_boxed: Box<dyn Saver>,
+    plain: User,
+    ref_cell: RefCell<User>,
+    cell: Cell<User>,
+    mutex: Mutex<User>,
+    rw_lock: RwLock<User>,
+    option: Option<User>,
+    vec: Vec<User>,
+    arc_ref_cell: Arc<RefCell<User>>,
+}
+
+impl<'a> Holder<'a> {
+    fn via_boxed(&self) { self.boxed.save(); }
+    fn via_rc(&self) { self.rc.save(); }
+    fn via_arc(&self) { self.arc.save(); }
+    fn via_qualified_rc(&self) { self.qualified_rc.save(); }
+    fn via_nested(&self) { self.nested.save(); }
+    fn via_borrowed(&self) { self.borrowed.save(); }
+    fn via_borrowed_mut(&self) { self.borrowed_mut.save(); }
+    fn via_dyn_boxed(&self) { self.dyn_boxed.persist(); }
+    fn via_plain(&self) { self.plain.save(); }
+    fn via_ref_cell(&self) { self.ref_cell.save(); }
+    fn via_cell(&self) { self.cell.save(); }
+    fn via_mutex(&self) { self.mutex.save(); }
+    fn via_rw_lock(&self) { self.rw_lock.save(); }
+    fn via_option(&self) { self.option.save(); }
+    fn via_vec(&self) { self.vec.save(); }
+    fn via_arc_ref_cell(&self) { self.arc_ref_cell.save(); }
+}
+
+fn via_boxed_param(u: Box<User>) { u.save(); }
+
+fn main() {}
+`,
+    });
+    result = await runPipelineFromRepo(root, () => {});
+  }, 60000);
+
+  afterAll(() => {
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    { caller: 'via_boxed', spelling: 'Box<User>', member: 'save', targets: ['Function:user.rs'] },
+    { caller: 'via_rc', spelling: 'Rc<User>', member: 'save', targets: ['Function:user.rs'] },
+    { caller: 'via_arc', spelling: 'Arc<User>', member: 'save', targets: ['Function:user.rs'] },
+    {
+      caller: 'via_qualified_rc',
+      spelling: 'std::rc::Rc<User>',
+      member: 'save',
+      targets: ['Function:user.rs'],
+    },
+    {
+      caller: 'via_nested',
+      spelling: 'Rc<Box<User>>',
+      member: 'save',
+      targets: ['Function:user.rs'],
+    },
+    { caller: 'via_borrowed', spelling: "&'a User", member: 'save', targets: ['Function:user.rs'] },
+    {
+      caller: 'via_borrowed_mut',
+      spelling: "&'a mut User",
+      member: 'save',
+      targets: ['Function:user.rs'],
+    },
+    {
+      caller: 'via_dyn_boxed',
+      spelling: 'Box<dyn Saver>',
+      member: 'persist',
+      targets: ['Function:saver.rs'],
+    },
+    {
+      caller: 'via_plain',
+      spelling: 'User (control)',
+      member: 'save',
+      targets: ['Function:user.rs'],
+    },
+    {
+      caller: 'via_boxed_param',
+      spelling: 'Box<User> parameter (control)',
+      member: 'save',
+      targets: ['Function:user.rs'],
+    },
+    { caller: 'via_ref_cell', spelling: 'RefCell<User>', member: 'save', targets: [] },
+    { caller: 'via_cell', spelling: 'Cell<User>', member: 'save', targets: [] },
+    { caller: 'via_mutex', spelling: 'Mutex<User>', member: 'save', targets: [] },
+    { caller: 'via_rw_lock', spelling: 'RwLock<User>', member: 'save', targets: [] },
+    { caller: 'via_option', spelling: 'Option<User>', member: 'save', targets: [] },
+    { caller: 'via_vec', spelling: 'Vec<User>', member: 'save', targets: [] },
+    { caller: 'via_arc_ref_cell', spelling: 'Arc<RefCell<User>>', member: 'save', targets: [] },
+  ])(
+    'resolves $member called from $caller through $spelling to $targets',
+    ({ caller, member, targets }) => {
+      const actual = getRelationships(result, 'CALLS')
+        .filter((edge) => edge.source === caller && edge.target === member)
+        .map((edge) => `${edge.targetLabel}:${edge.targetFilePath}`);
+      expect(actual).toEqual(targets);
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
 // Phase 8B: Deep field chain resolution (3-level)
 // ---------------------------------------------------------------------------
 
@@ -1859,13 +2134,38 @@ describe('Rust abstract dispatch (Repository trait)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// #2604: trait-object (&dyn Trait) receiver dispatch
+// ---------------------------------------------------------------------------
+
+describe('Rust dyn trait-object dispatch (#2604)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dyn-trait-object'), () => {});
+  }, 60000);
+
+  it('detects Impl1 struct and Behaviour trait', () => {
+    expect(getNodesByLabel(result, 'Struct')).toContain('Impl1');
+    expect(getNodesByLabel(result, 'Trait')).toContain('Behaviour');
+  });
+
+  it('emits exactly one CALLS edge from calls_via_dyn(b: &dyn Behaviour) to trait_target', () => {
+    const calls = getRelationships(result, 'CALLS');
+    const dynCalls = calls.filter(
+      (c) => c.source === 'calls_via_dyn' && c.target === 'trait_target',
+    );
+    expect(dynCalls.length).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // SM-11: Rust Child extends Parent — qualified-syntax MRO
 //
 // Companion integration test for the unit-level Rust qualified-syntax tests
 // in symbol-table.test.ts. Validates end-to-end that:
 //
-//   1. Direct `impl` methods on a struct resolve through the D0 owner-scoped
-//      path (`resolveMemberCall`) — the positive control.
+//   1. Direct `impl` methods on a struct resolve through the owner-scoped
+//      path — the positive control.
 //
 //   2. Trait-inherited default methods are NOT reachable via direct
 //      `obj.trait_method()` syntax. Rust requires the trait to be in scope
@@ -1873,9 +2173,9 @@ describe('Rust abstract dispatch (Repository trait)', () => {
 //      treats direct member calls as opaque to trait ancestry.
 //
 //      Previously this case emitted a false-positive CALLS edge via the
-//      permissive tail-return in resolveCallTarget — Codex review finding
-//      R3 (PR #744). The tail-return is now null-routed when D1-D4 receiver
-//      filtering produces zero matches on both file and owner dimensions.
+//      permissive tail-return in the legacy resolver — Codex review finding
+//      R3 (PR #744). It is now null-routed when receiver filtering produces
+//      zero matches on both file and owner dimensions.
 // ---------------------------------------------------------------------------
 
 describe('Rust Child extends Parent — qualified-syntax MRO (SM-11)', () => {
@@ -1908,15 +2208,1589 @@ describe('Rust Child extends Parent — qualified-syntax MRO (SM-11)', () => {
     // ancestry. `c.trait_only()` must null-route because `trait_only` is
     // defined on the trait, not on the Child struct.
     //
-    // The resolveCallTarget tail-return tightening (R3) is what makes this
-    // assertion testable: before the fix, resolveCallTarget would fall
-    // through D1-D4 (zero file matches, zero owner matches) and silently
-    // pick the single fuzzy candidate as a false-positive edge.
+    // The tail-return tightening (R3) is what makes this assertion testable:
+    // before the fix, the resolver would fall through the fuzzy tiers (zero
+    // file matches, zero owner matches) and silently pick the single fuzzy
+    // candidate as a false-positive edge.
     const calls = getRelationships(result, 'CALLS');
     const traitCall = calls.find(
       (c) =>
         c.target === 'trait_only' && c.source === 'run' && c.targetFilePath.includes('parent.rs'),
     );
     expect(traitCall).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Scoped inherent impl targets — ownership + collision (issue #1975)
+//
+// `impl a::Inner { ... }` (scoped_type_identifier target) now materializes an
+// Impl node keyed by the full scoped text, so its methods own through a real
+// node. A same-tail target in another module (`impl b::Inner`) stays a DISTINCT
+// Impl node — no merge, no mis-attribution. (Trait impls on a scoped struct path
+// — `impl T for a::Inner` — need qualified struct-node identity, deferred to #1978.)
+// ---------------------------------------------------------------------------
+
+describe('Rust scoped inherent impl — ownership + collision (issue #1975)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-scoped-impl'), () => {});
+  }, 60000);
+
+  it('owns each scoped inherent-impl method with no dangling HAS_METHOD edges', () => {
+    expect(findDanglingEdges(result, ['HAS_METHOD'])).toEqual([]);
+  });
+
+  // R3: a::Inner and b::Inner share a tail but must own through distinct Impl nodes.
+  it('keeps a::Inner and b::Inner impls distinct (no cross-wired methods)', () => {
+    const hasMethod = getRelationships(result, 'HAS_METHOD');
+    const fromA = hasMethod.find((e) => e.target === 'from_a');
+    const fromB = hasMethod.find((e) => e.target === 'from_b');
+    expect(fromA).toBeDefined();
+    expect(fromB).toBeDefined();
+    expect(fromA!.source).toBe('a::Inner');
+    expect(fromB!.source).toBe('b::Inner');
+    expect(fromA!.source).not.toBe(fromB!.source);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Inline mod-nested same-tail collision — distinct nodes (issue #1978)
+//
+// `mod outer { struct Inner; impl Inner }` + `mod other { struct Inner; impl Inner }`
+// must own their methods through TWO distinct nodes. On the pre-fix base both
+// `Inner` structs merge into one simple-keyed node and from_outer/from_other
+// cross-wire onto it (dangling:0 but wrong). Asserts the two methods resolve to
+// DISTINCT owner node ids (R7), not just dangle-free.
+//
+// DEFERRED (skip): the generic qualifiedNodeId mechanism (#1978) qualifies
+// class-like *type declarations* via the class-extractor. Rust methods live in
+// `impl Inner` blocks, and the inherent-impl owner branch in ast-helpers keys
+// the Impl node by the impl target's RAW text ("Inner") and returns BEFORE the
+// generic qualified-owner path — so it can't reuse `extractQualifiedName` (an
+// `impl_item` isn't a typeDeclaration). Qualifying the impl target by its
+// enclosing `mod` scope, plus matching it on the registry-primary graph bridge,
+// is separate machinery tracked as a follow-up. C++/Ruby land first (KTD-6).
+// ---------------------------------------------------------------------------
+
+// #1982: Rust same-tail nested-mod inherent-impl methods now own through DISTINCT
+// Impl nodes — mod outer's `impl Inner` → `Impl:...:outer.Inner`, mod other's →
+// `other.Inner`. The inherent-impl owner walk (ast-helpers `findEnclosingClassInfo`)
+// and the Impl-node materialization (parsing-processor / parse-worker) both qualify
+// an UNSCOPED impl target by its enclosing `mod_item` scope, byte-identically, so
+// the HAS_METHOD owner edge stays anchored. Structure-phase, so it holds on both
+// resolver legs. (Scoped `impl a::Inner` is unchanged — #1975.)
+describe('Rust inline mod-nested same-tail collision — distinct nodes (issue #1978/#1982)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-nested-tail-collision'), () => {});
+  }, 60000);
+
+  it('owns from_outer / from_other through distinct mod-qualified Impl nodes (no merge)', () => {
+    expect(findDanglingEdges(result, ['HAS_METHOD'])).toEqual([]);
+    const hm = getRelationships(result, 'HAS_METHOD');
+    const a = hm.find((e) => e.target === 'from_outer');
+    const b = hm.find((e) => e.target === 'from_other');
+    expect(a, 'HAS_METHOD -> from_outer').toBeDefined();
+    expect(b, 'HAS_METHOD -> from_other').toBeDefined();
+    // Pre-fix the two same-tail `Inner` impls merged onto one `Impl:...:Inner`
+    // node. KTD3: discriminate on the node id — each now carries its mod path.
+    expect(a!.rel.sourceId).not.toBe(b!.rel.sourceId);
+    expect(a!.rel.sourceId).toContain('outer.Inner');
+    expect(b!.rel.sourceId).toContain('other.Inner');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1992: GENERIC inherent-impl ownership — `impl<T> Inner<T>` methods own through
+// the mod-qualified Impl node, not orphaned to File.
+//
+// PR #1981 / `bc4a560d` qualified the UNSCOPED bare `impl Inner` target. A GENERIC
+// inherent-impl target (`impl<T> Inner<T>`) is a `generic_type` node, which the
+// inherent-impl owner walk (ast-helpers `findEnclosingClassInfo`) did not match —
+// so the walk returned null and the method got `File -> DEFINES` with NO HAS_METHOD
+// (orphaned; invisible to findDanglingEdges). The Impl NODE was already correctly
+// mod-qualified (the @name capture drills into the inner type_identifier,
+// tree-sitter-queries.ts), so the fix is owner-walk-only and the owner id == the
+// node id (`a.Inner` / `b.Inner`) by construction. Holds on both resolver legs
+// (structure-phase).
+// ---------------------------------------------------------------------------
+
+describe('Rust generic inherent-impl same-tail ownership — distinct nodes (issue #1992)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'rust-nested-tail-collision-generic'),
+      () => {},
+    );
+  }, 60000);
+
+  it('owns fa / fb through distinct mod-qualified Impl nodes (generic impl, no orphan)', () => {
+    const hm = getRelationships(result, 'HAS_METHOD');
+    const a = hm.find((e) => e.target === 'fa');
+    const b = hm.find((e) => e.target === 'fb');
+    // Pre-fix the generic-impl owner walk returns null, so fa/fb orphan to File
+    // (File -> DEFINES, no HAS_METHOD) — toBeDefined() fails on the pre-fix base.
+    expect(a, 'HAS_METHOD -> fa').toBeDefined();
+    expect(b, 'HAS_METHOD -> fb').toBeDefined();
+    // Owner id is the mod-qualified Impl node, byte-identical to the node id.
+    expect(a!.rel.sourceId).not.toBe(b!.rel.sourceId);
+    expect(a!.rel.sourceId).toContain('a.Inner');
+    expect(b!.rel.sourceId).toContain('b.Inner');
+    expect(findDanglingEdges(result, ['HAS_METHOD'])).toEqual([]);
+  });
+
+  // R6: scoped-generic `impl<T> crate::c::Scoped<T>` materializes no Impl node, so
+  // `fd` must NOT own through a phantom `c.Scoped` node — it stays orphaned
+  // (deferred). Guards against the owner walk minting an owner id for an
+  // unmaterialized node.
+  it('does not mint a phantom owner for a scoped-generic impl (fd orphaned, deferred)', () => {
+    const hm = getRelationships(result, 'HAS_METHOD');
+    expect(hm.find((e) => e.target === 'fd')).toBeUndefined();
+  });
+});
+
+// Same fixture forced through the WORKER pool (parse-worker.ts). The inherent-impl
+// owner walk is shared structure-phase logic, so generic-impl ownership must hold
+// on BOTH the sequential and worker paths.
+describe('Rust generic inherent-impl ownership — worker path parity (issue #1992)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'rust-nested-tail-collision-generic'),
+      () => {},
+      { workerPoolSize: 2 },
+    );
+  }, 120000);
+
+  it('genuinely used the worker pool', () => {
+    expect(result.usedWorkerPool).toBe(true);
+  });
+
+  it('owns fa / fb through distinct mod-qualified Impl nodes on the worker path', () => {
+    const hm = getRelationships(result, 'HAS_METHOD');
+    const a = hm.find((e) => e.target === 'fa');
+    const b = hm.find((e) => e.target === 'fb');
+    expect(a, 'HAS_METHOD -> fa').toBeDefined();
+    expect(b, 'HAS_METHOD -> fb').toBeDefined();
+    expect(a!.rel.sourceId).not.toBe(b!.rel.sourceId);
+    expect(a!.rel.sourceId).toContain('a.Inner');
+    expect(b!.rel.sourceId).toContain('b.Inner');
+    expect(findDanglingEdges(result, ['HAS_METHOD'])).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F3 (#1992 follow-up) — same-tail generic impls that ALSO share a method name
+// must materialize DISTINCT method (Function) nodes.
+//
+// `${className}.${methodName}` keys the method node id (Rust `fn`s carry the
+// `Function` label). Before this fix the bare inherent-impl arm set `className` to
+// the bare tail (`Inner`), so two same-tail generic impls under sibling mods that
+// each define `fn m` both keyed `Function:…:Inner.m#0` and collapsed onto ONE node
+// (graph addNode is first-write-wins) — the second `m` was silently dropped and
+// both HAS_METHOD edges targeted the survivor. The owner `classId` was already
+// mod-qualified, so HAS_METHOD *sources* stayed distinct, which masked the
+// collision (sourceId-only assertions passed). Qualifying `className`
+// (`a.Inner` / `b.Inner`) keys `a.Inner.m` / `b.Inner.m`, so both nodes survive
+// with distinct ids. Structure-phase, so it holds on both resolver legs and the
+// worker path.
+// ---------------------------------------------------------------------------
+
+describe('Rust same-tail generic impls with shared method name — distinct nodes (issue #1992)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'rust-generic-impl-same-method-name'),
+      () => {},
+    );
+  }, 60000);
+
+  it('materializes two distinct `m` method nodes (no first-write-wins collapse)', () => {
+    // Pre-fix: only one `m` Function node survives (the second is dropped on the
+    // colliding id) — length is 1, so toBe(2) fails on the pre-fix base.
+    const methods = getNodesByLabel(result, 'Function').filter((n) => n === 'm');
+    expect(methods.length).toBe(2);
+  });
+
+  it('owns each `m` through its own mod-qualified Impl node (distinct source AND target)', () => {
+    const hm = getRelationships(result, 'HAS_METHOD').filter((e) => e.target === 'm');
+    expect(hm.length).toBe(2);
+    // Owner edges were always distinct (classId is mod-qualified)…
+    expect(hm[0].rel.sourceId).not.toBe(hm[1].rel.sourceId);
+    const sources = [hm[0].rel.sourceId, hm[1].rel.sourceId].sort();
+    expect(sources[0]).toContain('a.Inner');
+    expect(sources[1]).toContain('b.Inner');
+    // …but the TARGET node collapsed pre-fix — this is the F3 assertion.
+    expect(hm[0].rel.targetId).not.toBe(hm[1].rel.targetId);
+    expect(findDanglingEdges(result, ['HAS_METHOD'])).toEqual([]);
+  });
+});
+
+// Same fixture forced through the WORKER pool — the impl owner walk + node-id
+// keying is shared structure-phase logic, so the distinct-node guarantee must hold
+// on the worker path too (parse-worker.ts mirrors parsing-processor.ts).
+describe('Rust same-tail generic impls with shared method name — worker path parity (issue #1992)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'rust-generic-impl-same-method-name'),
+      () => {},
+      { workerPoolSize: 2 },
+    );
+  }, 120000);
+
+  it('genuinely used the worker pool', () => {
+    expect(result.usedWorkerPool).toBe(true);
+  });
+
+  it('materializes two distinct `m` method nodes on the worker path', () => {
+    const methods = getNodesByLabel(result, 'Function').filter((n) => n === 'm');
+    expect(methods.length).toBe(2);
+    const hm = getRelationships(result, 'HAS_METHOD').filter((e) => e.target === 'm');
+    expect(hm.length).toBe(2);
+    expect(hm[0].rel.sourceId).not.toBe(hm[1].rel.sourceId);
+    expect(hm[0].rel.targetId).not.toBe(hm[1].rel.targetId);
+    expect(findDanglingEdges(result, ['HAS_METHOD'])).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F71 — union declarations resolve as Struct nodes (issue #1934)
+//
+// A `union` is deliberately captured as a Struct-labeled node (see the
+// rationale in languages/rust/query.ts): every resolution gate includes
+// Struct but excludes Union, so a Union-labeled node would be an unresolvable
+// orphan. These pipeline-level assertions pin BOTH that the node is labeled
+// Struct AND that it is genuinely resolvable (the union literal is a real
+// constructor).
+// ---------------------------------------------------------------------------
+
+describe('Rust union resolution (issue #1934 F71)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-union'), () => {});
+  }, 60000);
+
+  it('captures the union as a Struct node named MyUnion (not Union)', () => {
+    expect(getNodesByLabel(result, 'Struct')).toContain('MyUnion');
+    expect(getNodesByLabel(result, 'Union')).toEqual([]);
+  });
+
+  it('resolves the union literal MyUnion { .. } as a CALLS edge to the Struct', () => {
+    const calls = getRelationships(result, 'CALLS');
+    const ctor = calls.find((e) => e.source === 'make' && e.target === 'MyUnion');
+    expect(ctor).toBeDefined();
+    expect(ctor!.targetLabel).toBe('Struct');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F72 — macro invocations resolve to their definition (issue #1934)
+//
+// A `macro_rules! greet` invocation (`greet!(...)`) resolves via the
+// MacroRegistry to the Macro node, emitting a USES edge — NEVER a CALLS
+// edge, and NEVER binding to a same-named free function `fn greet`. Macro
+// resolution is owned by scope-resolution (the legacy DAG, removed in #942,
+// did not resolve macros).
+// ---------------------------------------------------------------------------
+
+describe('Rust macro resolution (issue #1934 F72)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-macro'), () => {});
+  }, 60000);
+
+  it('materializes both a Macro and a same-named Function node', () => {
+    expect(getNodesByLabel(result, 'Macro')).toContain('greet');
+    expect(getNodesByLabel(result, 'Function')).toContain('greet');
+  });
+
+  it('resolves greet!(..) as a USES edge to the Macro (not the Function)', () => {
+    const uses = getRelationships(result, 'USES');
+    const macroUse = uses.find((e) => e.source === 'run' && e.target === 'greet');
+    expect(macroUse).toBeDefined();
+    expect(macroUse!.targetLabel).toBe('Macro');
+  });
+
+  it('does NOT emit a CALLS edge from the macro invocation to fn greet', () => {
+    const calls = getRelationships(result, 'CALLS');
+    // The only run -> greet CALLS edge is the genuine fn call; it must target
+    // the Function, and there must be exactly one (the macro adds no CALLS).
+    const greetCalls = calls.filter((e) => e.source === 'run' && e.target === 'greet');
+    expect(greetCalls.length).toBe(1);
+    expect(greetCalls[0].targetLabel).toBe('Function');
+    // And no CALLS edge anywhere targets the Macro node.
+    expect(calls.every((e) => e.targetLabel !== 'Macro')).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #2514: duplicate type names must stay ambiguous regardless of duplicate
+// count or file order. The range-binding prepass used Map presence as an
+// ambiguity toggle (has→delete / else→set), so a 3rd same-named definition
+// re-inserted a resolvable — and wrong — cross-file type (the last-scanned
+// file's). The fix latches ambiguity in a separate Set: once a name has two
+// definitions it never resolves again.
+//
+// Observable: for-loop `for item in make() { item.save(); }` where each
+// `make()` (or each `Config` field) lives in its own file with no `use`
+// import, so the receiver type can only come from the global range-binding
+// map. A cross-file `save`/`run` CALLS edge means the name resolved.
+// ---------------------------------------------------------------------------
+
+describe('Rust duplicate-name ambiguity latch (#2514)', () => {
+  // Cross-file receiver-method CALLS edges emitted from the fixture driver fn.
+  const receiverCalls = (result: PipelineResult, source: string, method: string): RelEdge[] =>
+    getRelationships(result, 'CALLS').filter((c) => c.source === source && c.target === method);
+
+  // --- return-type registry (allReturnTypes) ---
+
+  describe('two same-named fns with different return types', () => {
+    let result: PipelineResult;
+    beforeAll(async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dup-return-2'), () => {});
+    }, 60000);
+
+    it('suppresses cross-file return-type inference — item.save() does not resolve', () => {
+      expect(receiverCalls(result, 'drive', 'save')).toEqual([]);
+    });
+  });
+
+  describe('three same-named fns with different return types', () => {
+    let result: PipelineResult;
+    beforeAll(async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dup-return-3'), () => {});
+    }, 60000);
+
+    it('still suppresses inference — the 3rd duplicate does not restore a binding', () => {
+      expect(receiverCalls(result, 'drive', 'save')).toEqual([]);
+    });
+  });
+
+  describe('three same-named fns, permuted input file order', () => {
+    let result: PipelineResult;
+    beforeAll(async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-dup-return-3-reordered'),
+        () => {},
+      );
+    }, 60000);
+
+    it('resolution is independent of file order — still no edge', () => {
+      expect(receiverCalls(result, 'drive', 'save')).toEqual([]);
+    });
+  });
+
+  describe('unique fn still infers normally (over-suppression guard)', () => {
+    let result: PipelineResult;
+    beforeAll(async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-unique-return'), () => {});
+    }, 60000);
+
+    it('resolves item.save() to User#save via cross-file return type', () => {
+      const edges = receiverCalls(result, 'drive', 'save');
+      expect(edges.length).toBe(1);
+      expect(edges[0]).toMatchObject({ source: 'drive', target: 'save', targetLabel: 'Function' });
+      expect(edges[0].targetFilePath).toContain('t_a.rs');
+    });
+  });
+
+  // --- field-type registry (allFieldTypes) via struct destructuring ---
+
+  describe('two same-named structs with conflicting field types', () => {
+    let result: PipelineResult;
+    beforeAll(async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dup-fields-2'), () => {});
+    }, 60000);
+
+    it('suppresses global field-type inference — db.run() does not resolve', () => {
+      expect(receiverCalls(result, 'use_it', 'run')).toEqual([]);
+    });
+  });
+
+  describe('three same-named structs with conflicting field types', () => {
+    let result: PipelineResult;
+    beforeAll(async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-dup-fields-3'), () => {});
+    }, 60000);
+
+    it('still suppresses field inference — the 3rd duplicate does not restore', () => {
+      expect(receiverCalls(result, 'use_it', 'run')).toEqual([]);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #2514 follow-up: when a `use` import disambiguates one of several same-named
+// definitions, the type must resolve to THAT definition (like the compiler),
+// not stay ambiguous. The bare-name map is ambiguous, but the call site's
+// import pins a single defining file, so range-binding reads that definition's
+// FULL return/field type — recovering generic element types the bare-name map
+// would have lost. Genuinely-ambiguous (no-import) duplicates still stay
+// unresolved (covered by the #2514 block above).
+// ---------------------------------------------------------------------------
+
+describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () => {
+  describe('for-loop over an imported generic-returning duplicate fn', () => {
+    let result: PipelineResult;
+    beforeAll(async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-import-dup-return'), () => {});
+    }, 60000);
+
+    it('resolves item.save() to the imported definition in t_b (Repo), not ambiguous', () => {
+      const edges = getRelationships(result, 'CALLS').filter(
+        (c) => c.source === 'drive' && c.target === 'save',
+      );
+      expect(edges.length).toBe(1);
+      expect(edges[0]).toMatchObject({ source: 'drive', target: 'save', targetLabel: 'Function' });
+      expect(edges[0].targetFilePath).toContain('t_b.rs');
+    });
+  });
+
+  describe('struct destructuring of an imported duplicate struct', () => {
+    let result: PipelineResult;
+    beforeAll(async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-import-dup-fields'), () => {});
+    }, 60000);
+
+    it('resolves db.run() to the imported definition in t_b (DbB) via its field type', () => {
+      const edges = getRelationships(result, 'CALLS').filter(
+        (c) => c.source === 'use_it' && c.target === 'run',
+      );
+      expect(edges.length).toBe(1);
+      expect(edges[0]).toMatchObject({ source: 'use_it', target: 'run', targetLabel: 'Function' });
+      expect(edges[0].targetFilePath).toContain('t_b.rs');
+    });
+  });
+
+  describe('aliased import (`use t_b::make as mk`) still resolves the definition', () => {
+    let result: PipelineResult;
+    beforeAll(async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-import-alias-return'), () => {});
+    }, 60000);
+
+    it('keys on the definition name, not the alias — item.save() resolves to t_b (Repo)', () => {
+      const edges = getRelationships(result, 'CALLS').filter(
+        (c) => c.source === 'drive' && c.target === 'save',
+      );
+      expect(edges.length).toBe(1);
+      expect(edges[0]).toMatchObject({ source: 'drive', target: 'save', targetLabel: 'Function' });
+      expect(edges[0].targetFilePath).toContain('t_b.rs');
+    });
+  });
+
+  describe('single glob import (`use t_b::*`) resolves the one globbed definition', () => {
+    let result: PipelineResult;
+    beforeAll(async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-import-glob-return'), () => {});
+    }, 60000);
+
+    it('resolves item.save() to t_b (Repo) via the one glob-target that defines it', () => {
+      const edges = getRelationships(result, 'CALLS').filter(
+        (c) => c.source === 'drive' && c.target === 'save',
+      );
+      expect(edges.length).toBe(1);
+      expect(edges[0]).toMatchObject({ source: 'drive', target: 'save', targetLabel: 'Function' });
+      expect(edges[0].targetFilePath).toContain('t_b.rs');
+    });
+  });
+
+  describe('two glob imports that both export the name stay ambiguous', () => {
+    let result: PipelineResult;
+    beforeAll(async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-import-glob-ambiguous'),
+        () => {},
+      );
+    }, 60000);
+
+    it('leaves item.save() unresolved when two `use x::*` both define make', () => {
+      const edges = getRelationships(result, 'CALLS').filter(
+        (c) => c.source === 'drive' && c.target === 'save',
+      );
+      expect(edges).toEqual([]);
+    });
+  });
+
+  describe('a local definition shadows a glob import', () => {
+    let result: PipelineResult;
+    beforeAll(async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-import-glob-local-shadows'),
+        () => {},
+      );
+    }, 60000);
+
+    it('resolves item.save() to the local make in main.rs, not the glob target', () => {
+      const edges = getRelationships(result, 'CALLS').filter(
+        (c) => c.source === 'drive' && c.target === 'save',
+      );
+      expect(edges.length).toBe(1);
+      expect(edges[0]).toMatchObject({ source: 'drive', target: 'save', targetLabel: 'Function' });
+      expect(edges[0].targetFilePath).toContain('main.rs');
+    });
+
+    it('links the receiver-producing call to the local make, not the glob (#821)', () => {
+      const edges = getRelationships(result, 'CALLS').filter(
+        (c) => c.source === 'drive' && c.target === 'make',
+      );
+      expect(edges.map((c) => c.targetFilePath)).toEqual(['src/main.rs']);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #821 — glob imports and `pub use …::*` re-exports
+//
+// A glob bound no names at all: `use m::*` only produced a file-level IMPORTS
+// edge, so calls through it resolved by global-name guessing or not at all, and
+// a named `use crate::a::f` was refused outright when `a` only had `f` through
+// `pub use b::*`. Every positive callee below has a same-named decoy in
+// `src/other/mod.rs` (or `src/decoy.rs`, `src/visible.rs`, `src/vis5.rs`), so
+// a name-based fallback cannot pass these rows — except `inner_tool`, whose
+// rows are pinned to their import instead; without Cargo metadata,
+// `via_named_barrel` still reaches it only by that fallback.
+// ---------------------------------------------------------------------------
+
+// Run with and without Cargo metadata: a workspace whose manifests GitNexus
+// cannot read resolves from the file layout alone, and must agree.
+describe.each([
+  ['with Cargo metadata', true],
+  ['from the file layout alone', false],
+])('Rust glob imports and glob re-exports (#821) %s', (_label, withCargo) => {
+  let result: PipelineResult;
+  let root: string;
+
+  beforeAll(async () => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-rust-glob-reexports-'));
+    writeFixtureRepo(root, {
+      ...(withCargo
+        ? { 'Cargo.toml': '[package]\nname = "globs"\nversion = "0.1.0"\nedition = "2021"\n' }
+        : {}),
+      // nushell's layout: the directory above holds a mod.rs republishing case::*.
+      'src/text/mod.rs': 'pub mod case;\npub use case::*;\n',
+      'src/text/case/mod.rs': 'pub mod upcase;\npub fn action() -> u32 { 10 }\n',
+      'src/text/case/upcase.rs': `pub fn action() -> u32 { 11 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn upcases() -> u32 { action() }
+}
+`,
+      'src/a/b/mod.rs': `pub fn deep_fn() -> u32 { 1 }
+pub fn named_fn() -> u32 { 2 }
+pub fn picked() -> u32 { 3 }
+pub struct Widget;
+impl Widget { pub fn spin(&self) -> u32 { 4 } }
+mod tests;
+`,
+      // Rust 2018 paths may start at a name declared in the module (`b`, `inner`).
+      'src/a/mod.rs': `pub mod b;
+pub use self::b::picked;
+pub use b::*;
+`,
+      'src/hidden/inner.rs': 'pub fn hidden_fn() -> u32 { 5 }\n',
+      'src/hidden/mod.rs': 'pub mod inner;\npub mod child;\nuse inner::*;\n',
+      // A private glob's names are visible to the module's descendants.
+      'src/hidden/child.rs':
+        'use super::hidden_fn;\npub fn from_descendant() -> u32 { hidden_fn() }\n',
+      'src/crated/inner.rs': 'pub fn crated_fn() -> u32 { 12 }\n',
+      'src/crated/mod.rs': 'pub mod inner;\npub(crate) use inner::*;\n',
+      // `lib` is an ordinary module name below the crate root.
+      'src/nest/mod.rs': 'pub mod lib;\npub fn nest_fn() -> u32 { 13 }\n',
+      'src/nest/lib.rs': 'use super::*;\npub fn from_nested_lib() -> u32 { nest_fn() }\n',
+      'src/cyc/left.rs': 'pub use super::right::*;\npub fn left_fn() -> u32 { 6 }\n',
+      'src/cyc/right.rs': 'pub use super::left::*;\npub fn right_fn() -> u32 { 7 }\n',
+      'src/cyc/mod.rs': 'pub mod left;\npub mod right;\n',
+      // A module and a fn of one name live in different namespaces: no E0659.
+      'src/kinds/mod.rs': 'pub mod tools;\n',
+      'src/kinds/tools.rs': 'pub fn inner_tool() -> u32 { 15 }\n',
+      'src/funcs.rs': 'pub fn tools() -> u32 { 14 }\n',
+      // The same pair republished: the module's own scope binds both too.
+      'src/facade.rs':
+        'pub use crate::kinds::*;\npub use crate::funcs::*;\npub fn facade_calls() -> u32 { tools() }\n',
+      'src/facade2.rs': 'pub use crate::facade::*;\n',
+      // An enum names a type only, so a glob barrel republishes it beside a fn.
+      'src/levels/mod.rs': 'pub mod kind;\npub mod ctor;\n',
+      'src/levels/kind.rs': 'pub enum Level { Low }\n',
+      'src/levels/ctor.rs': '#[allow(non_snake_case)]\npub fn Level() -> u32 { 19 }\n',
+      'src/lvl.rs': 'pub use crate::levels::kind::*;\npub use crate::levels::ctor::*;\n',
+      // Two globs collide on the value `gadgets`; the module `gadgets` does not.
+      'src/gv1.rs': 'pub fn gadgets() -> u32 { 1 }\n',
+      'src/gv2.rs': 'pub fn gadgets() -> u32 { 2 }\n',
+      'src/gkinds.rs': 'pub mod gadgets;\n',
+      'src/gkinds/gadgets.rs': 'pub fn gizmo() -> u32 { 16 }\n',
+      'src/nsbar.rs': 'pub use crate::gv1::*;\npub use crate::gv2::*;\npub use crate::gkinds::*;\n',
+      // Named re-exports may also give one name to a module and a fn.
+      'src/named.rs': 'pub use crate::kinds::tools;\npub use crate::funcs::tools;\n',
+      // A glob skips an item private to a module the importer is not inside.
+      'src/sib/mod.rs': 'pub mod pubside;\npub mod privside;\n',
+      'src/sib/pubside.rs': 'pub fn pick() -> u32 { 16 }\n',
+      'src/sib/privside.rs': 'fn pick() -> u32 { 17 }\npub fn own_pick() -> u32 { pick() }\n',
+      // An ancestor's private item is visible to its descendants: E0659.
+      'src/anc/mod.rs': 'pub mod kid;\nfn pick() -> u32 { 18 }\n',
+      'src/anc/kid.rs':
+        'use super::*;\nuse crate::sib::pubside::*;\npub fn ancestor_private() -> u32 { pick() }\n',
+      // A tuple struct names a value too, so it collides with a fn: E0659.
+      'src/shapes/mod.rs': 'pub mod ctor;\npub mod conv;\n',
+      'src/shapes/ctor.rs': 'pub struct Meters(pub u32);\n',
+      'src/shapes/conv.rs': '#[allow(non_snake_case)]\npub fn Meters(v: u32) -> u32 { v }\n',
+      'src/onlyglob.rs': 'pub use crate::p::*;\n',
+      'src/probe.rs': 'use crate::onlyglob::absent_fn;\n',
+      // A glob of a crate outside the workspace may supply any name.
+      'src/ext.rs': 'pub use std::collections::*;\n',
+      'src/extuser.rs':
+        'use crate::ext::HashMap;\npub fn make() -> usize { HashMap::<u32, u32>::new().len() }\n',
+      'src/p.rs': 'pub fn both() -> u32 { 8 }\n',
+      'src/q.rs': 'pub fn both() -> u32 { 9 }\n',
+      'src/other/mod.rs': `pub fn deep_fn() -> u32 { 90 }
+pub fn named_fn() -> u32 { 91 }
+pub fn picked() -> u32 { 92 }
+pub fn hidden_fn() -> u32 { 93 }
+pub fn left_fn() -> u32 { 94 }
+pub fn right_fn() -> u32 { 95 }
+pub fn spin() -> u32 { 96 }
+pub fn shadowed() -> u32 { 97 }
+pub fn crated_fn() -> u32 { 98 }
+pub fn nest_fn() -> u32 { 99 }
+pub fn tools() -> u32 { 100 }
+#[allow(non_snake_case)]
+pub fn Level() -> u32 { 101 }
+pub fn pick7() -> u32 { 102 }
+pub fn gizmo() -> u32 { 103 }
+pub fn action() -> u32 { 104 }
+pub fn pick() -> u32 { 105 }
+pub fn pick2() -> u32 { 106 }
+pub fn pick4() -> u32 { 107 }
+`,
+      // Restricted visibility: a glob skips what the importer cannot see.
+      'src/vis/mod.rs':
+        'pub mod inner;\npub mod inner2;\nuse self::inner::*;\npub fn parent_sees() -> u32 { pick2() }\n',
+      'src/vis/inner.rs': 'pub(super) fn pick2() -> u32 { 1 }\n',
+      'src/vis/inner2.rs': 'pub(in crate::vis) fn pick4() -> u32 { 1 }\n',
+      // `pub(in super::super::qv)` leads back down to `qv`: `pub(super)`.
+      'src/qv/mod.rs': 'pub mod own;\npub mod sib;\n',
+      'src/qv/own.rs': 'pub(in super::super::qv) fn pick7() -> u32 { 1 }\n',
+      'src/qv/sib.rs': 'use super::own::*;\npub fn inside_qualified_in() -> u32 { pick7() }\n',
+      'src/visible.rs':
+        'pub fn pick2() -> u32 { 2 }\npub fn pick4() -> u32 { 2 }\npub fn pick7() -> u32 { 2 }\n',
+      'src/secret.rs': 'fn helper9() -> u32 { 1 }\npub fn uses_helper() -> u32 { helper9() }\n',
+      // One file giving one name to a module and a fn.
+      'src/both.rs': 'pub mod gear;\npub fn gear() -> u32 { 1 }\n',
+      'src/both/gear.rs': 'pub fn cog() -> u32 { 2 }\n',
+      // A local fn beside a glob-imported module of its name.
+      'src/cogs.rs': 'pub mod wheel;\n',
+      'src/cogs/wheel.rs': 'pub fn spoke() -> u32 { 3 }\n',
+      'src/mixed.rs': 'pub use crate::cogs::*;\npub fn wheel() -> u32 { 4 }\n',
+      'src/decoy.rs':
+        'pub fn gear() -> u32 { 9 }\npub fn cog() -> u32 { 9 }\npub fn wheel() -> u32 { 9 }\npub fn spoke() -> u32 { 9 }\npub fn helper9() -> u32 { 9 }\n',
+      // An inline module's items are not the file's; a barrel republishes neither.
+      'src/inl.rs':
+        'pub mod m {\n    pub fn pick5() -> u32 { 1 }\n    fn pick6() -> u32 { 1 }\n}\n',
+      'src/vis5.rs': 'pub fn pick5() -> u32 { 2 }\npub fn pick6() -> u32 { 2 }\n',
+      'src/bar5.rs': 'pub use crate::inl::*;\npub use crate::vis5::*;\npub use crate::secret::*;\n',
+      'src/lib.rs': `pub mod a;
+pub mod cyc;
+pub mod text;
+pub mod hidden;
+pub mod crated;
+pub mod nest;
+pub mod other;
+pub mod kinds;
+pub mod funcs;
+pub mod facade;
+pub mod facade2;
+pub mod levels;
+pub mod lvl;
+pub mod named;
+pub mod sib;
+pub mod anc;
+pub mod shapes;
+pub mod onlyglob;
+pub mod probe;
+pub mod ext;
+pub mod extuser;
+pub mod p;
+pub mod q;
+pub mod users;
+pub mod vis;
+pub mod visible;
+pub mod secret;
+pub mod both;
+pub mod cogs;
+pub mod mixed;
+pub mod decoy;
+pub mod inl;
+pub mod vis5;
+pub mod bar5;
+pub mod qv;
+pub mod gv1;
+pub mod gv2;
+pub mod gkinds;
+pub mod nsbar;
+pub use crate::a::named_fn;
+pub use crate::a::Widget as Gadget;
+`,
+      'src/users.rs': `use crate::a::deep_fn;
+use crate::named_fn;
+use crate::Gadget;
+use crate::crated::crated_fn;
+use crate::cyc::left::right_fn;
+use crate::cyc::right::left_fn;
+
+pub fn via_glob_reexport() -> u32 { deep_fn() }
+pub fn via_chain() -> u32 { named_fn() }
+pub fn via_alias_type() -> u32 { let g = Gadget; g.spin() }
+pub fn via_crate_glob() -> u32 { crated_fn() }
+pub fn via_cycle_right() -> u32 { right_fn() }
+pub fn via_cycle_left() -> u32 { left_fn() }
+
+pub mod restricted {
+    use crate::vis::inner::*;
+    use crate::vis::inner2::*;
+    use crate::visible::*;
+    pub fn via_pub_super() -> u32 { pick2() }
+    pub fn via_pub_in() -> u32 { pick4() }
+}
+pub mod private_only {
+    use crate::secret::*;
+    pub fn via_private_only() -> u32 { helper9() }
+    pub fn via_private_barrel() -> u32 {
+        use crate::bar5::helper9;
+        helper9()
+    }
+}
+pub mod same_file {
+    pub fn named_same_file() -> u32 {
+        use crate::both::gear;
+        gear() + gear::cog()
+    }
+    pub fn glob_same_file() -> u32 {
+        use crate::both::*;
+        gear() + gear::cog()
+    }
+    pub fn local_and_glob() -> u32 {
+        use crate::mixed::*;
+        wheel() + wheel::spoke()
+    }
+}
+pub mod inline_barrel {
+    use crate::bar5::*;
+    pub fn via_inline_barrel() -> u32 { pick5() + pick6() }
+}
+
+pub mod globbed {
+    use crate::a::*;
+    pub fn glob_of_glob() -> u32 { deep_fn() }
+    pub fn glob_of_named() -> u32 { picked() }
+}
+
+// hidden's private glob is not visible here, so only other supplies the name.
+pub mod peek {
+    use crate::hidden::*;
+    use crate::other::*;
+    pub fn via_private_glob() -> u32 { hidden_fn() }
+}
+
+pub mod mixed {
+    use crate::kinds::*;
+    use crate::funcs::*;
+    pub fn two_namespaces() -> u32 { tools() }
+}
+
+// Consumers of barrels that give one name to a module and a fn.
+pub mod barrels {
+    pub mod glob_of_facade {
+        use crate::facade::*;
+        pub fn via_barrel_glob() -> u32 { tools() + tools::inner_tool() }
+    }
+    pub mod named_from_facade {
+        use crate::facade::tools;
+        pub fn via_barrel_named() -> u32 { tools() + tools::inner_tool() }
+    }
+    pub mod named_from_named {
+        use crate::named::tools;
+        pub fn via_named_barrel() -> u32 { tools() + tools::inner_tool() }
+    }
+    pub mod barrel_of_barrel {
+        use crate::facade2::tools;
+        pub fn via_barrel_chain() -> u32 { tools() }
+    }
+    pub mod type_beside_fn {
+        use crate::lvl::Level;
+        pub fn via_level() -> u32 { Level() }
+    }
+    pub mod glob_of_named {
+        use crate::named::*;
+        pub fn via_named_barrel_glob() -> u32 { tools() }
+    }
+}
+
+pub mod siblings {
+    use crate::sib::pubside::*;
+    use crate::sib::privside::*;
+    pub fn via_visible_glob() -> u32 { pick() }
+}
+
+pub mod shaped {
+    use crate::shapes::ctor::*;
+    use crate::shapes::conv::*;
+    pub fn tuple_ctor() -> u32 { let _ = Meters(1); 0 }
+}
+
+pub mod no_methods {
+    use crate::a::b::*;
+    pub fn bare_method_name() -> u32 { spin() }
+}
+
+pub mod ambiguous {
+    use crate::p::*;
+    use crate::q::*;
+    pub fn two_globs() -> u32 { both() }
+}
+
+pub mod value_collision {
+    use crate::nsbar::*;
+    pub fn mod_beside_value_collision() -> u32 { gadgets::gizmo() }
+}
+
+pub mod qualified_in {
+    use crate::qv::own::*;
+    use crate::visible::*;
+    pub fn via_qualified_in() -> u32 { pick7() }
+}
+
+pub mod shadowing {
+    use crate::other::*;
+    fn shadowed() -> u32 { 0 }
+    pub fn local_wins() -> u32 { shadowed() }
+}
+`,
+      'src/a/b/tests.rs': 'use super::*;\npub fn from_child_file() -> u32 { deep_fn() }\n',
+    });
+    result = await runPipelineFromRepo(root, () => {});
+  }, 60000);
+
+  afterAll(() => {
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const targetsOf = (source: string): string[] =>
+    getRelationships(result, 'CALLS')
+      .filter((c) => c.source === source)
+      .map((c) => `${c.targetFilePath}:${c.target}`)
+      .sort();
+
+  it.each([
+    ['via_glob_reexport', 'src/a/b/mod.rs:deep_fn'],
+    ['via_chain', 'src/a/b/mod.rs:named_fn'],
+    ['via_alias_type', 'src/a/b/mod.rs:spin'],
+    ['via_cycle_right', 'src/cyc/right.rs:right_fn'],
+    ['via_cycle_left', 'src/cyc/left.rs:left_fn'],
+    ['glob_of_glob', 'src/a/b/mod.rs:deep_fn'],
+    ['glob_of_named', 'src/a/b/mod.rs:picked'],
+    ['from_child_file', 'src/a/b/mod.rs:deep_fn'],
+    // `super` of an inline `mod tests` is its own file, not the file's parent.
+    ['upcases', 'src/text/case/upcase.rs:action'],
+    ['local_wins', 'src/users.rs:shadowed'],
+    ['from_nested_lib', 'src/nest/mod.rs:nest_fn'],
+    ['two_namespaces', 'src/funcs.rs:tools'],
+    ['facade_calls', 'src/funcs.rs:tools'],
+    ['via_visible_glob', 'src/sib/pubside.rs:pick'],
+    ['via_named_barrel_glob', 'src/funcs.rs:tools'],
+    ['via_barrel_chain', 'src/funcs.rs:tools'],
+    ['via_level', 'src/levels/ctor.rs:Level'],
+    ['parent_sees', 'src/vis/inner.rs:pick2'],
+    ['via_pub_super', 'src/visible.rs:pick2'],
+    ['via_pub_in', 'src/visible.rs:pick4'],
+  ])('%s resolves to %s', (source, target) => {
+    expect(targetsOf(source)).toEqual([target]);
+  });
+
+  // A barrel that gives one name to a module and a fn republishes both.
+  it.each(['via_barrel_glob', 'via_barrel_named', 'via_named_barrel'])(
+    '%s calls both the fn and the module behind one re-exported name',
+    (source) => {
+      expect(targetsOf(source)).toEqual(['src/funcs.rs:tools', 'src/kinds/tools.rs:inner_tool']);
+    },
+  );
+
+  // `inner_tool` has no decoy (see above): these bind it through their imports.
+  it.each(
+    withCargo
+      ? ['via_barrel_glob', 'via_barrel_named', 'via_named_barrel']
+      : ['via_barrel_glob', 'via_barrel_named'],
+  )('%s binds the module half through its import, not the name guess', (source) => {
+    const bound = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === source && c.target === 'inner_tool',
+    );
+    expect(bound.map((c) => `${c.sourceFilePath}->${c.targetFilePath} ${c.rel.reason}`)).toEqual([
+      'src/users.rs->src/kinds/tools.rs import-resolved',
+    ]);
+  });
+
+  it.each([
+    ['named_same_file', ['src/both.rs:gear', 'src/both/gear.rs:cog']],
+    ['glob_same_file', ['src/both.rs:gear', 'src/both/gear.rs:cog']],
+    ['local_and_glob', ['src/cogs/wheel.rs:spoke', 'src/mixed.rs:wheel']],
+    ['via_inline_barrel', ['src/vis5.rs:pick5', 'src/vis5.rs:pick6']],
+  ])('%s binds every namespace of the name it imports', (source, targets) => {
+    expect(targetsOf(source)).toEqual(targets);
+  });
+
+  // Both ends: the caller's file and every callee its globs can see.
+  it.each([
+    ['src/users.rs', 'via_qualified_in', ['src/visible.rs:pick7']],
+    ['src/qv/sib.rs', 'inside_qualified_in', ['src/qv/own.rs:pick7']],
+    ['src/users.rs', 'mod_beside_value_collision', ['src/gkinds/gadgets.rs:gizmo']],
+  ])('%s %s binds only what its globs can see', (file, source, targets) => {
+    const calls = getRelationships(result, 'CALLS').filter((c) => c.source === source);
+    expect(calls.map((c) => c.sourceFilePath)).toEqual(targets.map(() => file));
+    expect(targetsOf(source)).toEqual(targets);
+  });
+
+  it.each(['via_private_only', 'via_private_barrel'])(
+    '%s does not import a private item through a glob outside its module',
+    (source) => {
+      expect(targetsOf(source)).not.toContain('src/secret.rs:helper9');
+    },
+  );
+
+  // rustc accepts `crate::m::name` through a restricted glob only where that
+  // glob is visible; which crate a file belongs to needs Cargo metadata.
+  if (withCargo) {
+    it.each([
+      ['via_crate_glob', 'src/crated/inner.rs:crated_fn'],
+      ['from_descendant', 'src/hidden/inner.rs:hidden_fn'],
+    ])('%s resolves to %s through a restricted glob', (source, target) => {
+      expect(targetsOf(source)).toEqual([target]);
+    });
+
+    it('does not target a module whose globs cannot supply the name', () => {
+      expect(importsOf('src/probe.rs')).not.toContain('src/onlyglob.rs');
+      expect(importsOf('src/extuser.rs')).toContain('src/ext.rs');
+    });
+  }
+
+  it('does not republish names through a private `use m::*`', () => {
+    expect(targetsOf('via_private_glob')).toEqual(['src/other/mod.rs:hidden_fn']);
+  });
+
+  it('does not bind an impl method through a glob', () => {
+    expect(targetsOf('bare_method_name')).not.toContain('src/a/b/mod.rs:spin');
+  });
+
+  it('refuses a name two globs supply', () => {
+    expect(
+      targetsOf('two_globs').filter((t) => t === 'src/p.rs:both' || t === 'src/q.rs:both'),
+    ).toEqual([]);
+  });
+
+  it('refuses an ancestor private item beside a glob-imported one', () => {
+    expect(targetsOf('ancestor_private').filter((t) => t.endsWith(':pick'))).toEqual([]);
+  });
+
+  it('refuses a tuple struct beside a glob-imported fn of its name', () => {
+    // Only the name guess, which ignores imports, may still pick the sole fn.
+    const bound = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'tuple_ctor' && c.rel.reason !== 'global-name-fallback',
+    );
+    expect(bound.map((c) => `${c.targetFilePath}:${c.target}`)).toEqual([]);
+  });
+
+  const importsOf = (file: string): string[] =>
+    getRelationships(result, 'IMPORTS')
+      .filter((r) => r.sourceFilePath === file)
+      .map((r) => r.targetFilePath)
+      .sort();
+
+  it('keeps the file dependency of globs whose every name collides', () => {
+    expect(importsOf('src/users.rs')).toEqual(expect.arrayContaining(['src/p.rs', 'src/q.rs']));
+  });
+});
+
+// A `src/bin/<name>.rs` binary is a crate of its own (#821): its `crate::a` is
+// `src/bin/tool/a.rs`, so `b` inside `a` sees an item `pub(in crate::a)`.
+// `bin/` is a default-ignored build-output name; this repo opts back in.
+describe.each([
+  ['with Cargo metadata', true],
+  ['from the file layout alone', false],
+])('Rust restricted visibility in a binary crate (#821) %s', (_label, withCargo) => {
+  const result = useFixture('rust-bin-visibility', {
+    ...(withCargo
+      ? { 'Cargo.toml': '[package]\nname = "bins"\nversion = "0.1.0"\nedition = "2021"\n' }
+      : {}),
+    '.gitnexusignore': '!src/bin/\n',
+    'src/lib.rs': 'pub fn pick8() -> u32 { 9 }\n',
+    'src/bin/tool.rs': 'mod a;\nfn main() {}\n',
+    'src/bin/tool/a.rs': 'pub mod b;\npub(in crate::a) fn pick8() -> u32 { 1 }\n',
+    'src/bin/tool/a/b.rs': 'use super::*;\npub fn via_bin_crate() -> u32 { pick8() }\n',
+  });
+
+  it('binds an item restricted to a module of the binary from inside that module', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((c) => c.source === 'via_bin_crate');
+    expect(calls.map((c) => `${c.sourceFilePath}->${c.targetFilePath}:${c.target}`)).toEqual([
+      'src/bin/tool/a/b.rs->src/bin/tool/a.rs:pick8',
+    ]);
+  });
+});
+
+// A crate rooted at the repository root (`rustc lib.rs`, or Cargo's
+// `[lib] path = "lib.rs"`) read from the file layout: `crate::gear` names the
+// module file `gear.rs` and the root's `fn gear` alike (#821).
+describe('Rust module homonym in a crate rooted at the repository root (#821)', () => {
+  const result = useFixture('rust-root-homonym', {
+    'lib.rs': 'pub mod gear;\npub mod user;\npub mod decoy;\npub fn gear() -> u32 { 1 }\n',
+    'gear.rs': 'pub fn cog() -> u32 { 2 }\n',
+    'user.rs': 'use crate::gear;\npub fn rooted() -> u32 { gear() + gear::cog() }\n',
+    'decoy.rs': 'pub fn gear() -> u32 { 9 }\npub fn cog() -> u32 { 9 }\n',
+  });
+
+  it('imports and calls both the module file and the root fn', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((c) => c.source === 'rooted');
+    expect(calls.map((c) => `${c.sourceFilePath}->${c.targetFilePath}:${c.target}`).sort()).toEqual(
+      ['user.rs->gear.rs:cog', 'user.rs->lib.rs:gear'],
+    );
+    const imports = getRelationships(result(), 'IMPORTS').filter(
+      (r) => r.sourceFilePath === 'user.rs',
+    );
+    expect(imports.map((r) => r.targetFilePath).sort()).toEqual(['gear.rs', 'lib.rs']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #2730 — a module-qualified call must not bind to a same-named local fn
+//
+// `tools::dispatch(...)` is captured as a FREE call named `dispatch`. Before
+// the fix the qualifier was discarded, so the scope-chain walk bound the bare
+// tail to the ENCLOSING same-named wrapper and emitted a self-loop — the real
+// cross-module edge never existed, and `impact` on the callee reported the
+// production caller as absent (risk LOW, 0 affected processes) while still
+// labelling itself `epistemic: "exact"`.
+// ---------------------------------------------------------------------------
+
+describe('Rust module-qualified free calls (#2730)', () => {
+  describe('flat src/ layout', () => {
+    let result: PipelineResult;
+
+    beforeAll(async () => {
+      result = await runPipelineFromRepo(
+        path.join(FIXTURES, 'rust-2730-samename-wrapper'),
+        () => {},
+      );
+    }, 60000);
+
+    it('binds tools::dispatch to tools.rs, not to the same-named wrapper (use ::{self})', () => {
+      const edges = getRelationships(result, 'CALLS').filter(
+        (c) => c.sourceFilePath === 'src/sched.rs' && c.source === 'dispatch',
+      );
+      expect(edges.length).toBe(1);
+      expect(edges[0]).toMatchObject({
+        source: 'dispatch',
+        target: 'dispatch',
+        targetFilePath: 'src/tools.rs',
+      });
+      expect(edges[0].rel.reason).toBe('import-resolved');
+    });
+
+    it('binds tools::dispatch through a bare `mod tools;` with no use binding', () => {
+      const edges = getRelationships(result, 'CALLS').filter(
+        (c) => c.sourceFilePath === 'src/main.rs' && c.source === 'dispatch',
+      );
+      expect(edges.length).toBe(1);
+      expect(edges[0]).toMatchObject({ target: 'dispatch', targetFilePath: 'src/tools.rs' });
+    });
+
+    it('binds a fully path-qualified crate::tools::dispatch to tools.rs', () => {
+      const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'crate_qualified');
+      expect(edges.length).toBe(1);
+      expect(edges[0]).toMatchObject({ target: 'dispatch', targetFilePath: 'src/tools.rs' });
+    });
+
+    it('leaves genuinely unqualified calls on the lexical scope chain', () => {
+      const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'run');
+      expect(edges.length).toBe(1);
+      expect(edges[0]).toMatchObject({ target: 'dispatch', targetFilePath: 'src/sched.rs' });
+      expect(edges[0].rel.reason).toBe('local-call');
+    });
+  });
+
+  describe('cargo workspace crates/<name>/src layout', () => {
+    let result: PipelineResult;
+
+    beforeAll(async () => {
+      result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-crate-layout'), () => {});
+    }, 60000);
+
+    it('resolves crate::tools through the use edge when no sibling file matches the path', () => {
+      const edges = getRelationships(result, 'CALLS').filter(
+        (c) => c.sourceFilePath === 'crates/noob/src/agent/sched.rs' && c.source === 'dispatch',
+      );
+      expect(edges.length).toBe(1);
+      expect(edges[0]).toMatchObject({
+        target: 'dispatch',
+        targetFilePath: 'crates/noob/src/tools/mod.rs',
+      });
+    });
+
+    it('keeps the unqualified sibling call local', () => {
+      const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'execute');
+      expect(edges.length).toBe(1);
+      expect(edges[0].targetFilePath).toBe('crates/noob/src/agent/sched.rs');
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #2730 — path resolution over the module tree (rustc semantics)
+//
+// The leading segments of a path name MODULES, resolved in the type namespace,
+// so a same-named `fn` (value namespace) can never shadow them. `crate::`,
+// `self::` and `super::` are prefix transforms on the calling module, and the
+// final segment is a member of the resolved module — including members it only
+// re-exports.
+// ---------------------------------------------------------------------------
+
+describe('Rust qualified paths resolve against the module tree (#2730)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-gaps'), () => {});
+  }, 60000);
+
+  it('resolves a multi-segment path a::b::dispatch() past a same-named local fn', () => {
+    const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'nested');
+    expect(edges.length).toBe(1);
+    expect(edges[0]).toMatchObject({ target: 'dispatch', targetFilePath: 'src/a/b.rs' });
+  });
+
+  it('resolves super::dispatch() to the parent module, not the caller file', () => {
+    const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'go');
+    expect(edges.length).toBe(1);
+    expect(edges[0]).toMatchObject({ target: 'dispatch', targetFilePath: 'src/a/mod.rs' });
+  });
+
+  it('ignores a function-local fn of the same name in the target module (H3)', () => {
+    const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'via_reexport');
+    expect(edges.length).toBe(1);
+    expect(edges[0]).toMatchObject({ target: 'dispatch', targetFilePath: 'src/tools.rs' });
+  });
+
+  it('follows a `pub use` re-export through to the original definition', () => {
+    const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'via_reexport');
+    expect(edges.length).toBe(1);
+    expect(edges[0]).toMatchObject({ target: 'dispatch', targetFilePath: 'src/tools.rs' });
+  });
+
+  it('does not bind a leading :: path into the local module of the same name', () => {
+    // `::tools::dispatch()` names an EXTERN crate. GitNexus does not model extern
+    // crates, so the qualified tier must refuse; whatever the unchanged lexical
+    // tier then does is out of scope here. What must NOT happen is this binding
+    // to the local `tools` module as though the `::` were absent.
+    const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'via_extern');
+    expect(edges.filter((c) => c.targetFilePath === 'src/tools.rs')).toEqual([]);
+  });
+
+  it('does not treat a private `use` as a re-export', () => {
+    const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'via_private');
+    expect(edges).toEqual([]);
+  });
+
+  it('keeps every qualified target distinct from the crate-root fn of the same name', () => {
+    const targets = getRelationships(result, 'CALLS')
+      .filter((c) => ['nested', 'go', 'via_reexport'].includes(c.source))
+      .map((c) => c.targetFilePath)
+      .sort();
+    expect(targets).toEqual(['src/a/b.rs', 'src/a/mod.rs', 'src/tools.rs']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #2730 review H1 — module identity carries the crate.
+//
+// A cargo workspace routinely gives several members the same internal module
+// name. With identity by path segments alone, `crates/alpha/src/tools.rs` and
+// `crates/beta/src/tools.rs` were the SAME module: where only one defined the
+// member the call bound across crates, and where both did the lookup tied and
+// refused — handing the site back to the lexical walk that reinstates the very
+// self-loop #2730 is about. Rust has no implicit cross-crate paths, so two
+// modules in different crates are never the same module.
+// ---------------------------------------------------------------------------
+
+describe('Rust qualified calls stay inside their own crate (#2730 review H1)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-workspace-crates'), () => {});
+  }, 60000);
+
+  it('binds alpha::sched::dispatch to alpha tools, not beta', () => {
+    const edges = getRelationships(result, 'CALLS').filter(
+      (c) => c.sourceFilePath === 'crates/alpha/src/sched.rs' && c.source === 'dispatch',
+    );
+    expect(edges.length).toBe(1);
+    expect(edges[0]).toMatchObject({
+      target: 'dispatch',
+      targetFilePath: 'crates/alpha/src/tools.rs',
+    });
+  });
+
+  it('binds beta::sched::dispatch to beta tools, not alpha', () => {
+    const edges = getRelationships(result, 'CALLS').filter(
+      (c) => c.sourceFilePath === 'crates/beta/src/sched.rs' && c.source === 'dispatch',
+    );
+    expect(edges.length).toBe(1);
+    expect(edges[0]).toMatchObject({
+      target: 'dispatch',
+      targetFilePath: 'crates/beta/src/tools.rs',
+    });
+  });
+
+  it('emits no self-loop in either crate', () => {
+    const selfLoops = getRelationships(result, 'CALLS').filter(
+      (c) =>
+        c.source === 'dispatch' && c.target === 'dispatch' && c.sourceFilePath === c.targetFilePath,
+    );
+    expect(selfLoops).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #2730 review H2 — a `use` binding must name a MODULE, not a type.
+//
+// Import resolution deliberately strips a trailing symbol segment when probing
+// for a file, so `use crate::client::ClientBuilder;` also resolves to
+// `client/mod.rs`. Taking that at face value made the imported TYPE look like
+// the module `client`, and `ClientBuilder::new()` bound to an unrelated
+// module-level `new` instead of the associated function.
+// ---------------------------------------------------------------------------
+
+describe('Rust type-qualified calls are not treated as module paths (#2730 review H2)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-type-qualified'), () => {});
+  }, 60000);
+
+  it('binds ClientBuilder::new() to the associated fn, not the module-level new', () => {
+    const edges = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'build' && c.target === 'new',
+    );
+    expect(edges.map((c) => c.rel.targetId)).toEqual([
+      'Function:src/client/mod.rs:ClientBuilder.new#0',
+    ]);
+  });
+
+  it('still resolves a genuine module qualifier', () => {
+    const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'via_module');
+    expect(edges.length).toBe(1);
+    expect(edges[0]).toMatchObject({ target: 'new', targetFilePath: 'src/client/mod.rs' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #2742 — same-named items at different module depths are distinct nodes.
+//
+// Node identity was `<label>:<file>:<qualifiedName>` with no module path, so an
+// inline `mod inner { fn dispatch }` and a crate-root `fn dispatch` in the same
+// file collapsed onto one node, first-wins. Resolution already picked the right
+// definition; the target simply was not representable, so a correct resolution
+// still rendered as a self-loop and `impact` reported the real callee unreached.
+// ---------------------------------------------------------------------------
+
+describe('Rust items are qualified by their enclosing mod chain (#2742)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-gaps'), () => {});
+  }, 60000);
+
+  it('gives an inline-mod member its own node, distinct from the crate-root item', () => {
+    const ids: string[] = [];
+    result.graph.forEachNode((n) => {
+      if (n.label === 'Function' && n.properties.name === 'dispatch') ids.push(n.id);
+    });
+    expect(ids).toContain('Function:src/main.rs:inner.dispatch');
+    expect(ids).toContain('Function:src/main.rs:dispatch');
+  });
+
+  it('resolves inner::dispatch() to the inline member, not back to the caller', () => {
+    const edges = getRelationships(result, 'CALLS').filter(
+      (c) => c.sourceFilePath === 'src/main.rs' && c.source === 'dispatch',
+    );
+    expect(edges.length).toBe(1);
+    expect(edges[0].rel.targetId).toBe('Function:src/main.rs:inner.dispatch');
+  });
+
+  // Fixture-wide rather than pinned to one edge, because the #2730 symptom is a
+  // CLASS of mis-binding: any qualified call whose leading segment names an
+  // inline module can land back on the enclosing same-name item. The preceding
+  // test pins the one target we know regressed; this one fails if the same fault
+  // reappears through any other path in the fixture. `rust-2730-gaps` contains no
+  // self-recursive function, so an empty result is the correct invariant — adding
+  // one to the fixture means narrowing this filter, not deleting the test.
+  it('emits no self-loop for the inline-mod wrapper', () => {
+    const selfLoops = getRelationships(result, 'CALLS').filter(
+      (c) => c.rel.sourceId === c.rel.targetId,
+    );
+    expect(selfLoops).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #2745 review — mod-qualifying a node id must not orphan its member edges.
+//
+// The mint (parse-worker) and the owner-edge anchor (findEnclosingClassInfo) are
+// computed independently. #2742 re-keyed ids by the enclosing `mod` chain but the
+// anchor is minted from the container's BARE name and only follows a qualified
+// shape when the provider sets `classExtractor.qualifiedNodeId`, which Rust does
+// not. Every `struct` / `trait` / `enum` / `impl` inside a `mod` therefore had a
+// node id no member edge pointed at, and the rows were dropped at COPY time.
+//
+// Guarded here with the UNFILTERED findDanglingEdges. Every other dangling
+// assertion in this file passes `['HAS_METHOD']`, which is exactly why the
+// HAS_PROPERTY breakage shipped green.
+// ---------------------------------------------------------------------------
+
+describe('Rust containers inside a mod keep their member edges (#2745 review)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2742-mod-members'), () => {});
+  }, 60000);
+
+  it('leaves no dangling edge of ANY type', () => {
+    expect(findDanglingEdges(result)).toEqual([]);
+  });
+
+  // Asserts the NODE id, not just the edge's anchor: the anchor was already bare
+  // while the bug was live, so an edge-only assertion passes in both builds. The
+  // half that moved is the mint.
+  it('keeps a mod-scoped struct and its field on one agreed id', () => {
+    const structIds: string[] = [];
+    result.graph.forEachNode((n) => {
+      if (n.label === 'Struct' && n.properties.name === 'Config') structIds.push(n.id);
+    });
+    expect(structIds).toEqual(['Struct:src/main.rs:Config']);
+
+    const hasProperty = getRelationships(result, 'HAS_PROPERTY').filter(
+      (e) => e.target === 'retries',
+    );
+    expect(hasProperty).toMatchObject([
+      {
+        rel: {
+          sourceId: 'Struct:src/main.rs:Config',
+          targetId: 'Property:src/main.rs:Config.retries',
+        },
+      },
+    ]);
+  });
+
+  it('keeps a scoped inherent-impl target inside a mod at its raw path (#1975)', () => {
+    const implIds: string[] = [];
+    result.graph.forEachNode((n) => {
+      if (n.label === 'Impl') implIds.push(n.id);
+    });
+    expect(implIds).toEqual(['Impl:src/main.rs:a::Inner']);
+
+    const hasMethod = getRelationships(result, 'HAS_METHOD').filter((e) => e.target === 'helper');
+    expect(hasMethod).toMatchObject([{ rel: { sourceId: 'Impl:src/main.rs:a::Inner' } }]);
+  });
+
+  it('still links a trait impl declared inside a mod to the trait method', () => {
+    const implementsEdges = getRelationships(result, 'METHOD_IMPLEMENTS');
+    expect(implementsEdges).toMatchObject([
+      {
+        rel: {
+          sourceId: 'Function:src/main.rs:Config.go#0',
+          targetId: 'Function:src/main.rs:Runner.go#0',
+        },
+      },
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #2745 review — the #2730 self-loop survived one `mod` deeper.
+//
+// A `mod` nested inside an inline `mod` binds in the PARENT module's scope.
+// `declaresSubmodule` looked it up through `moduleScopeByFile`, which maps a file
+// to its root `Module` scope only, so a nested inline module was invisible: the
+// candidate was never yielded, the hook refused, and the shared lexical tier bound
+// `tools::dispatch()` to the enclosing same-name `dispatch`.
+//
+// Inline module paths are now derived from the MEMBERS' `namespacePrefix` — a `mod`
+// def carries no nesting information of its own, and a `Namespace` scope owns its
+// own def rather than its children's, so neither channel could answer this.
+// ---------------------------------------------------------------------------
+
+describe('Rust nested inline modules resolve (#2745 review)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2742-nested-mods'), () => {});
+  }, 60000);
+
+  it('resolves a nested inline module member instead of the enclosing same-name fn', () => {
+    const edges = getRelationships(result, 'CALLS').filter(
+      (c) => c.rel.sourceId === 'Function:src/main.rs:outer.dispatch',
+    );
+    expect(edges).toMatchObject([
+      { rel: { targetId: 'Function:src/main.rs:outer.tools.dispatch' } },
+    ]);
+  });
+
+  it('resolves three levels deep', () => {
+    const midToDeep = getRelationships(result, 'CALLS').filter(
+      (c) => c.rel.sourceId === 'Function:src/main.rs:a.b.mid',
+    );
+    expect(midToDeep).toMatchObject([{ rel: { targetId: 'Function:src/main.rs:a.b.c.deep' } }]);
+  });
+
+  it('emits no self-loop anywhere in the nested fixture', () => {
+    const selfLoops = getRelationships(result, 'CALLS').filter(
+      (c) => c.rel.sourceId === c.rel.targetId,
+    );
+    expect(selfLoops).toEqual([]);
+  });
+
+  // A `mod` inside a `fn` is already position-qualified by the enclosing-callable
+  // pass, so prepending the mod segment placed it OUTSIDE the callable and the id
+  // read as `helper.wrapper.dispatch@L:C` — the inverse of the real nesting.
+  it('does not hoist a mod declared inside a fn above the callable', () => {
+    const ids: string[] = [];
+    result.graph.forEachNode((n) => {
+      if (n.label === 'Function' && n.properties.name === 'dispatch') ids.push(n.id);
+    });
+    // Prefix rather than an exact `@line:col`, so adding a line to the fixture
+    // above does not turn this into a coordinate-maintenance test.
+    expect(
+      ids.filter((id) => id.startsWith('Function:src/main.rs:wrapper.dispatch@')),
+    ).toHaveLength(1);
+    expect(ids.filter((id) => id.includes(':helper.'))).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #2745 review — an imported type outranks a same-named module at the crate root.
+//
+// Widening the negative filter to inline `mod` names let a type-qualified call
+// through when a module happened to share the type's name. The crate-root-relative
+// candidate — the loosest one, a guess at a path the caller never wrote — then
+// captured it, producing an edge to a callee the source does not name. The base
+// emitted no edge, which per the doctrine quoted in `ids.ts` is the correct failure
+// direction: a missing edge is recoverable, a fabricated caller misleads `impact`.
+// ---------------------------------------------------------------------------
+
+describe('Rust type-qualified calls outrank a same-named module (#2745 review)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2742-type-vs-module'), () => {});
+  }, 60000);
+
+  it('never binds an imported type to the crate-root module of the same name', () => {
+    const fromCall = getRelationships(result, 'CALLS').filter(
+      (c) => c.rel.sourceId === 'Function:src/b.rs:call',
+    );
+    const targets = fromCall.map((c) => c.rel.targetId);
+    expect(targets).not.toContain('Function:src/lib.rs:Buffer.with_capacity');
+  });
+
+  it('leaves the module member itself intact as a node', () => {
+    const ids: string[] = [];
+    result.graph.forEachNode((n) => {
+      if (n.label === 'Function' && n.properties.name === 'with_capacity') ids.push(n.id);
+    });
+    expect(ids).toContain('Function:src/lib.rs:Buffer.with_capacity');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Module-qualified factory calls type their result (#3498 follow-up).
+//
+// `let x = rp::make(); x.m()` bound `x` to `rp`: the call-return rule kept only
+// the text before the first `::` (the `Foo::new()` idiom), so the function name
+// was gone and `make`'s declared `-> C` was never read. The aliased module path
+// `rp::make()` also failed to resolve as a call, because `rp` names no module
+// file.
+// ---------------------------------------------------------------------------
+
+describe('Rust module-qualified factory result types (#3498 follow-up)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'rust-qualified-factory-return'),
+      () => {},
+    );
+  }, 60000);
+
+  const callsFrom = (source: string, target: string) =>
+    getRelationships(result, 'CALLS')
+      .filter((edge) => edge.source === source && edge.target === target)
+      .map((edge) => edge.rel.targetId)
+      .sort();
+
+  it.each([
+    'alias_call',
+    'module_call',
+    'crate_call',
+    'inline_alias',
+    'inline_module',
+    'inline_crate',
+  ])("types %s from make's return annotation", (source) => {
+    expect(callsFrom(source, 'm')).toEqual(['Function:src/modx.rs:C.m#0']);
+  });
+
+  it('does not let a let-bound value shadow the module segment of a path', () => {
+    expect(callsFrom('local_shadow', 'm')).toEqual([
+      'Function:src/modx.rs:C.m#0',
+      'Function:src/modx.rs:Other.m#0',
+    ]);
+  });
+
+  it('keeps reading a type-qualified call as the type', () => {
+    expect(callsFrom('type_qualified', 'm')).toEqual(['Function:src/modx.rs:Other.m#0']);
+  });
+
+  it.each(['untyped_alias', 'untyped_inline'])(
+    'does not guess a receiver type for %s',
+    (source) => {
+      expect(callsFrom(source, 'm')).toEqual([]);
+    },
+  );
+
+  it.each([
+    ['alias_call', 'make'],
+    ['inline_alias', 'make'],
+    ['untyped_alias', 'untyped'],
+  ])('resolves the aliased module path in %s to modx::%s', (source, target) => {
+    const edges = getRelationships(result, 'CALLS').filter(
+      (edge) => edge.source === source && edge.target === target,
+    );
+    expect(edges.map((edge) => [edge.rel.targetId, edge.rel.reason])).toEqual([
+      [`Function:src/modx.rs:${target}`, 'import-resolved'],
+    ]);
+  });
+
+  it('records the untyped receivers as dropped sites instead of an exact miss', () => {
+    const dropped = getResolutionOutcomes(result)
+      .filter((outcome) => outcome.kind === 'suppressed')
+      .filter(
+        (outcome) => outcome.reason === 'receiver-unresolved' && outcome.filePath === 'src/main.rs',
+      )
+      .map((outcome) => `${outcome.range.startLine}:${outcome.siteKind}:${outcome.name}`)
+      .sort();
+    expect(dropped).toEqual(['44:call:m', '44:read:m', '48:call:m', '48:read:m']);
   });
 });

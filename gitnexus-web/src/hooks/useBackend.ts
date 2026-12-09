@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { probeBackend, setBackendUrl as setServiceUrl } from '../services/backend-client';
+import { probeBackendStatus, setBackendUrl as setServiceUrl } from '../services/backend-client';
 import { DEFAULT_BACKEND_URL } from '../config/ui-constants';
 
 // ── localStorage keys ────────────────────────────────────────────────────────
@@ -13,6 +13,12 @@ export interface UseBackendResult {
   isConnected: boolean;
   /** Currently checking connection */
   isProbing: boolean;
+  /**
+   * The last probe got a 401 from the public edge's token gate. The deploy is
+   * reachable; it just needs an access token. Use it to prompt for one instead
+   * of telling the user to start a server that is already running.
+   */
+  isUnauthorized: boolean;
   /** Current backend URL */
   backendUrl: string;
   /** Start polling for server availability (setTimeout chain, visibility-aware) */
@@ -36,9 +42,13 @@ export function useBackend(): UseBackendResult {
 
   const [isConnected, setIsConnected] = useState(false);
   const [isProbing, setIsProbing] = useState(false);
+  const [isUnauthorized, setIsUnauthorized] = useState(false);
 
   // Race-condition guard: monotonically increasing probe ID
   const probeIdRef = useRef(0);
+  const invalidateProbe = useCallback(() => {
+    ++probeIdRef.current;
+  }, []);
 
   // ── Core probe logic ───────────────────────────────────────────────────────
 
@@ -47,13 +57,15 @@ export function useBackend(): UseBackendResult {
     setIsProbing(true);
 
     try {
-      const ok = await probeBackend();
+      const status = await probeBackendStatus();
       if (id !== probeIdRef.current) return false;
-      setIsConnected(ok);
-      return ok;
+      setIsConnected(status === 'ok');
+      setIsUnauthorized(status === 'unauthorized');
+      return status === 'ok';
     } catch {
       if (id === probeIdRef.current) {
         setIsConnected(false);
+        setIsUnauthorized(false);
       }
       return false;
     } finally {
@@ -63,90 +75,74 @@ export function useBackend(): UseBackendResult {
     }
   }, []);
 
-  // ── Polling for server detection (setTimeout chain, no overlap) ──────────
-
-  const pollingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [isPolling, setIsPolling] = useState(false);
+  const startPolling = useCallback(() => setIsPolling(true), []);
+  const stopPolling = useCallback(() => setIsPolling(false), []);
 
-  const probeRef = useRef(probe);
-  probeRef.current = probe;
+  // The retry timer and the visibility listener share one polling lifetime.
+  // Stopping or unmounting can happen while the probe is awaiting a response.
+  useEffect(() => {
+    if (!isPolling) return;
 
-  const stopPolling = useCallback(() => {
-    if (pollingTimerRef.current !== null) {
-      clearTimeout(pollingTimerRef.current);
-      pollingTimerRef.current = null;
-    }
-    setIsPolling(false);
-  }, []);
+    let active = true;
+    let inFlight = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
 
-  const startPolling = useCallback(() => {
-    stopPolling();
-    setIsPolling(true);
+    const clearTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
 
     const schedule = () => {
-      pollingTimerRef.current = setTimeout(async () => {
-        if (document.hidden) {
-          // Don't reschedule — visibilitychange handler restarts the chain
-          pollingTimerRef.current = null;
-          return;
-        }
-        const ok = await probeRef.current();
-        if (ok) {
-          setIsPolling(false);
-          pollingTimerRef.current = null;
-        } else {
-          schedule();
-        }
+      if (document.hidden) return;
+      timer = setTimeout(() => {
+        timer = null;
+        void poll();
       }, 3_000);
     };
 
-    schedule();
-  }, [stopPolling]);
+    const poll = async () => {
+      if (!active || inFlight || document.hidden) return;
+      inFlight = true;
+      const ok = await probe();
+      inFlight = false;
+      if (!active) return;
 
-  // On tab return during polling, clear pending timer, probe, and reschedule if needed
-  useEffect(() => {
-    if (!isPolling) return;
+      if (ok) {
+        stopPolling();
+      } else {
+        schedule();
+      }
+    };
+
     const handleVisibility = () => {
-      if (!document.hidden) {
-        // Clear any pending timer so we don't double-fire
-        if (pollingTimerRef.current !== null) {
-          clearTimeout(pollingTimerRef.current);
-          pollingTimerRef.current = null;
-        }
-        // Probe immediately, then restart the polling chain if still disconnected
-        void probeRef.current().then((ok) => {
-          if (!ok && isPolling) {
-            // Restart the setTimeout chain — schedule is captured in startPolling's closure,
-            // so we re-call startPolling which clears+restarts cleanly.
-            startPolling();
-          }
-        });
-      }
+      clearTimer();
+      if (!document.hidden) void poll();
     };
-    document.addEventListener('visibilitychange', handleVisibility);
-    return () => document.removeEventListener('visibilitychange', handleVisibility);
-  }, [isPolling, startPolling]);
 
-  // Cleanup polling on unmount
-  useEffect(() => {
+    document.addEventListener('visibilitychange', handleVisibility);
+    schedule();
     return () => {
-      if (pollingTimerRef.current !== null) {
-        clearTimeout(pollingTimerRef.current);
-      }
+      active = false;
+      clearTimer();
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, []);
+  }, [isPolling, probe, stopPolling]);
 
   // ── Mount: sync service URL + auto-probe ─────────────────────────────────
-
   useEffect(() => {
     setServiceUrl(backendUrl);
     void probe();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    // Ignore an outstanding response from this mount (including effect replay).
+    return invalidateProbe;
+  }, [backendUrl, invalidateProbe, probe]);
 
   return {
     isConnected,
     isProbing,
+    isUnauthorized,
     backendUrl,
     startPolling,
     stopPolling,

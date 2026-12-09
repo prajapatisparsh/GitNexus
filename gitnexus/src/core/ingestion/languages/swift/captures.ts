@@ -29,7 +29,11 @@
  * hoist onto `Foo`'s scope (`populateClassOwnedMembers` completes the
  * ownership stamp) — the same mechanism C# uses for `partial class`.
  *
- * Pure given the input source text. No I/O, no globals consulted.
+ * Not pure: besides returning the captures (no I/O; they depend only on the
+ * source text), it writes the module-level latest-file slot of the file's
+ * name facts (`name-facts.ts`), which the provider reads back as the
+ * capture side channel right after; a later call for another file
+ * replaces it.
  */
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
@@ -37,19 +41,129 @@ import {
   nodeIfType,
   nodeToCapture,
   syntheticCapture,
+  walkNamedTree,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
 import { splitSwiftImport } from './import-decomposer.js';
+import { swiftQualifiedBaseTail } from './base-type.js';
 import { computeSwiftArityMetadata } from './arity-metadata.js';
-import { synthesizeSwiftReceiverBinding } from './receiver-binding.js';
+import {
+  findEnclosingTypeDeclaration,
+  synthesizeSwiftReceiverBinding,
+} from './receiver-binding.js';
 import { synthesizeSwiftSignatureBindings } from './signature-bindings.js';
+import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
 import { getSwiftParser, getSwiftScopeQuery } from './query.js';
+import { preprocessSwiftConditionalDirectives } from './conditional-directive-preprocess.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { collectSwiftWrapperFacts } from './wrapper-facts.js';
+import { recordSwiftNameFacts } from './name-facts.js';
+
+const SWIFT_INTEGER_LITERALS = new Set([
+  'integer_literal',
+  'hex_literal',
+  'oct_literal',
+  'bin_literal',
+]);
+
+/**
+ * A Swift subscript (`repos[0]`, a call node whose suffix is `[...]`) selects
+ * one element only with a single unlabeled integer-literal operand. A range, a
+ * range held in a variable, a labeled operand (`repos[keyPath: 0]`, a
+ * user-defined subscript) or any other operand may select a slice or call an
+ * overload, so it is left unresolved.
+ */
+function swiftSubscriptSelectsElement(subscript: SyntaxNode): boolean {
+  const operands = subscript.lastNamedChild?.firstNamedChild?.namedChildren ?? [];
+  if (operands.length !== 1) return false;
+  const [operand] = operands;
+  if (operand.childForFieldName('name') !== null) return false;
+  return SWIFT_INTEGER_LITERALS.has((operand.childForFieldName('value') ?? operand).type);
+}
+
+/**
+ * Structural receiver chain for a call whose receiver is itself an
+ * expression, so resolution can type it by folding over structure instead of
+ * re-parsing the receiver's source text. Self-gating: a non-call match, an
+ * absent receiver, or a chain with no nameable base all leave `grouped`
+ * untouched.
+ */
+function synthesizeSwiftReceiverChain(
+  grouped: Record<string, Capture>,
+  receiverNode: SyntaxNode | undefined,
+): void {
+  synthesizeReceiverChainCapture(grouped, receiverNode, undefined, swiftSubscriptSelectsElement);
+}
+
+/**
+ * Name of the type that lexically owns `node` — the nearest enclosing
+ * `class_declaration` (which in tree-sitter-swift is also how `struct` and
+ * `extension` parse) or `protocol_declaration`.
+ *
+ * Qualifies a method def as `<Type>.<method>` (#2807 follow-up). Swift's
+ * structure phase already keys the graph node that way (`A.run#1`), but the
+ * resolver-side def carried only `run`, and the bridge's every label-scoped key
+ * is built from the def's name — so two classes in one file each declaring
+ * `func run` fell through to the label-agnostic simple key, which is
+ * first-write-wins. The result: EVERY call in both bodies was attributed to
+ * whichever `run` registered first, which collected duplicate edges while its
+ * twin collected none. Renaming one method, or moving it to another file, made
+ * both resolve — which is what identified the collision as name-keyed and
+ * per-file rather than positional.
+ *
+ * An `extension Foo` wraps the extended type in a `user_type`, which may be
+ * qualified (`extension Outer.Inner`) or carry generic arguments
+ * (`extension Set<Int>`), so the trailing `type_identifier` is taken — the
+ * spelling has to match the owner the structure phase used to build the node id.
+ *
+ * Both halves delegate rather than re-derive: `findEnclosingTypeDeclaration`
+ * (receiver-binding.ts) decides what the enclosing type IS, so a method's owner
+ * qualifier and its `self` binding cannot disagree, and `swiftBaseTypeIdentifier`
+ * reads the name STRUCTURALLY. An earlier version split the node text on `<` and
+ * `.`, which only approximates the tree: generic arguments live in a sibling
+ * `type_arguments` node that the walk skips outright.
+ */
+function swiftEnclosingTypeName(node: SyntaxNode): string | null {
+  const typeNode = findEnclosingTypeDeclaration(node);
+  if (typeNode === null) return null;
+  const nameNode = typeNode.childForFieldName('name');
+  if (nameNode === null) return null;
+  const tail = swiftBaseTypeIdentifier(nameNode)?.text.trim() ?? '';
+  return tail.length > 0 ? tail : null;
+}
 
 /** Declaration anchors that carry function-like arity metadata. */
 const FUNCTION_DECL_TAGS = ['@declaration.method', '@declaration.constructor'] as const;
+
+const SWIFT_CALLABLE_CAPTURE_OPTIONS = {
+  functionNodeTypes: new Set(['function_declaration', 'lambda_literal']),
+  callNodeTypes: new Set(['call_expression']),
+  parameterListNodeTypes: new Set(['value_arguments']),
+  parameterNodeTypes: new Set(['parameter']),
+  bindingNodeTypes: new Set(['property_declaration']),
+  assignmentNodeTypes: new Set(['assignment']),
+  identifierNodeTypes: new Set(['simple_identifier', 'type_identifier']),
+  extractFunctionParameters: (node: SyntaxNode) =>
+    node.namedChildren.filter(
+      (child): child is SyntaxNode => child !== null && child.type === 'parameter',
+    ),
+  // tree-sitter-swift fields `a ?? b` as `value` / `if_nil` and `c ? a : b` as
+  // `if_true` / `if_false`, neither of which the shared field-based branch
+  // rule knows, so only the last operand flowed (#3354).
+  valueAlternatives: (node: SyntaxNode) => {
+    const [first, second] =
+      node.type === 'nil_coalescing_expression'
+        ? [node.childForFieldName('value'), node.childForFieldName('if_nil')]
+        : node.type === 'ternary_expression'
+          ? [node.childForFieldName('if_true'), node.childForFieldName('if_false')]
+          : [null, null];
+    return first !== null && second !== null ? [first, second] : undefined;
+  },
+} as const;
 
 /** tree-sitter-swift node types that carry arity. */
 const FUNCTION_NODE_TYPES = [
@@ -67,14 +181,21 @@ const RECEIVER_NODE_TYPES = [
 
 export function emitSwiftScopeCaptures(
   sourceText: string,
-  _filePath: string,
+  filePath: string,
   cachedTree?: unknown,
+  sourceMeta?: { readonly originalText?: string },
 ): readonly CaptureMatch[] {
   // Reuse the parse phase's cached Tree when available; otherwise parse.
+  // `extractParsedFile` already applies `preprocessSource` on this path, but
+  // this emitter is also called directly (benchmarks, capture goldens, the
+  // scope-capture tripwire), and those callers must see the same program the
+  // pipeline does. The transform is idempotent, so applying it twice is a
+  // no-op; it is length-preserving, so offsets still index `sourceText`.
   let tree = cachedTree as ReturnType<ReturnType<typeof getSwiftParser>['parse']> | undefined;
   if (tree === undefined) {
-    tree = parseSourceSafe(getSwiftParser(), sourceText, undefined, {
-      bufferSize: getTreeSitterBufferSize(sourceText),
+    const parseText = preprocessSwiftConditionalDirectives(sourceText);
+    tree = parseSourceSafe(getSwiftParser(), parseText, undefined, {
+      bufferSize: getTreeSitterBufferSize(parseText),
     });
     recordCacheMiss();
   } else {
@@ -102,6 +223,26 @@ export function emitSwiftScopeCaptures(
     }
     if (Object.keys(grouped).length === 0) continue;
 
+    // The grammar gives an additive RHS call the whole binary-expression
+    // anchor. Start at its own callee so it cannot share the LHS call identity.
+    const additiveCall = grouped['@reference.additive-call'];
+    const additiveName = nodeMap['@reference.name'];
+    if (additiveCall !== undefined && additiveName !== undefined) {
+      const callNode = nodeMap['@reference.additive-call'];
+      grouped['@reference.call.free'] = {
+        ...additiveCall,
+        name: '@reference.call.free',
+        text: sourceText.slice(additiveName.startIndex, callNode.endIndex),
+        range: {
+          ...additiveCall.range,
+          startLine: additiveName.startPosition.row + 1,
+          startCol: additiveName.startPosition.column,
+        },
+      };
+      nodeMap['@reference.call.free'] = callNode;
+      delete grouped['@reference.additive-call'];
+    }
+
     // ── Imports ──────────────────────────────────────────────────────
     if (grouped['@import.statement'] !== undefined) {
       const stmtNode = nodeIfType(nodeMap['@import.statement'], 'import_declaration');
@@ -112,6 +253,7 @@ export function emitSwiftScopeCaptures(
           continue;
         }
       }
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped); // defensive fallback
       continue;
     }
@@ -124,6 +266,26 @@ export function emitSwiftScopeCaptures(
       if (stmtNode !== null) {
         for (const synth of synthesizeOptionalBindings(stmtNode)) out.push(synth);
       }
+      continue;
+    }
+
+    // The query deliberately recognizes the compact `lhs = call()` shape;
+    // enforce "untyped lhs" here because tree-sitter queries cannot express
+    // absence of Swift's sibling type_annotation robustly. A typed declaration
+    // remains authoritative and must never enter return-type replay.
+    if (grouped['@call-result-assignment.call'] !== undefined) {
+      const callNode = nodeIfType(nodeMap['@call-result-assignment.call'], 'call_expression');
+      let property = callNode?.parent;
+      while (property?.type === 'await_expression' || property?.type === 'try_expression') {
+        property = property.parent;
+      }
+      if (
+        property?.type !== 'property_declaration' ||
+        property.namedChildren.some((child) => child.type === 'type_annotation')
+      ) {
+        continue;
+      }
+      out.push(grouped);
       continue;
     }
 
@@ -157,6 +319,7 @@ export function emitSwiftScopeCaptures(
       const span = `${navNode.startIndex}-${navNode.endIndex}`;
       if (seenReadSpans.has(span)) continue;
       seenReadSpans.add(span);
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
       continue;
     }
@@ -210,6 +373,25 @@ export function emitSwiftScopeCaptures(
       }
     }
 
+    // ── Qualify a method/constructor def with its owning type (#2807). ──
+    // Emitted before the `@scope.function` branch below, which pushes and
+    // `continue`s; a Swift `function_declaration` matches both patterns.
+    if (grouped['@declaration.qualified_name'] === undefined) {
+      const ownerTag = FUNCTION_DECL_TAGS.find((t) => grouped[t] !== undefined);
+      const declaredName = grouped['@declaration.name']?.text;
+      const declNode = ownerTag === undefined ? null : nodeMap[ownerTag];
+      if (ownerTag !== undefined && declaredName !== undefined && declNode != null) {
+        const owner = swiftEnclosingTypeName(declNode);
+        if (owner !== null) {
+          grouped['@declaration.qualified_name'] = syntheticCapture(
+            '@declaration.qualified_name',
+            declNode,
+            `${owner}.${declaredName}`,
+          );
+        }
+      }
+    }
+
     // ── @scope.function: arity + receiver + signature bindings. ──────
     if (grouped['@scope.function'] !== undefined) {
       const fnNodeForArity = nodeIfType(
@@ -218,7 +400,18 @@ export function emitSwiftScopeCaptures(
           nodeMap['@declaration.constructor'],
         ...FUNCTION_NODE_TYPES,
       );
-      if (fnNodeForArity !== null) attachArityMetadata(grouped, fnNodeForArity);
+      if (fnNodeForArity !== null) {
+        attachArityMetadata(grouped, fnNodeForArity);
+        const returnType = swiftMethodConfig.extractReturnType?.(fnNodeForArity);
+        if (returnType !== undefined && returnType !== '') {
+          grouped['@declaration.return-type'] = syntheticCapture(
+            '@declaration.return-type',
+            fnNodeForArity,
+            returnType,
+          );
+        }
+      }
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
 
       const recvNode = nodeIfType(nodeMap['@scope.function'], ...RECEIVER_NODE_TYPES);
@@ -236,7 +429,17 @@ export function emitSwiftScopeCaptures(
     const declTag = FUNCTION_DECL_TAGS.find((t) => grouped[t] !== undefined);
     if (declTag !== undefined) {
       const fnNode = nodeIfType(nodeMap[declTag], ...FUNCTION_NODE_TYPES);
-      if (fnNode !== null) attachArityMetadata(grouped, fnNode);
+      if (fnNode !== null) {
+        attachArityMetadata(grouped, fnNode);
+        const returnType = swiftMethodConfig.extractReturnType?.(fnNode);
+        if (returnType !== undefined && returnType !== '') {
+          grouped['@declaration.return-type'] = syntheticCapture(
+            '@declaration.return-type',
+            fnNode,
+            returnType,
+          );
+        }
+      }
     }
 
     // ── Constructor calls: Swift has no `new`, so `Foo()` is a free call
@@ -279,12 +482,85 @@ export function emitSwiftScopeCaptures(
       }
     }
 
+    synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
     out.push(grouped);
   }
+
+  // ── Emit inheritance references for scope-resolution EXTENDS / IMPLEMENTS ──
+  // Walk every class/struct/enum/actor/extension and protocol declaration's
+  // inheritance specifiers and synthesize `@reference.inherits` captures so
+  // the registry-primary path emits EXTENDS / IMPLEMENTS (mirrors C++ /
+  // C# / Java). Without this, Swift inheritance edges came only from the
+  // legacy heritage-capture leg (removed in #942), which the worker pipeline
+  // drops for registry-primary languages (issue #1951).
+  out.push(...synthesizeSwiftInheritanceReferences(tree.rootNode));
+  const wrappers = collectSwiftWrapperFacts(
+    tree.rootNode,
+    filePath,
+    out,
+    sourceMeta?.originalText ?? sourceText,
+  );
+  out.push(...synthesizeCallableFlowCaptures(tree.rootNode, SWIFT_CALLABLE_CAPTURE_OPTIONS));
+  // What this file declares and uses, for narrowing persisted `import` edges.
+  // A side effect read back by `collectSwiftCaptureSideChannel`; captures
+  // unchanged.
+  recordSwiftNameFacts(filePath, tree.rootNode, wrappers);
 
   return out;
 }
 
+/**
+ * Synthesize `@reference.inherits` captures from Swift inheritance
+ * specifiers so the registry-primary scope-resolution path emits
+ * EXTENDS / IMPLEMENTS edges (mirrors `synthesizeCsharpInheritanceReferences`
+ * / `emitCppInheritanceCaptures`). Without this, Swift inheritance edges came
+ * only from the legacy heritage-capture leg (removed in #942), dropped for
+ * registry-primary languages in the worker pipeline (issue #1951).
+ *
+ * Scope matches the legacy SWIFT_QUERIES heritage blocks exactly: a
+ * `class_declaration` (class / struct / enum / actor / extension all share
+ * this node) or a `protocol_declaration`, each with an
+ * `(inheritance_specifier inherits_from: (user_type (type_identifier)))`.
+ * The EXTENDS-vs-IMPLEMENTS split is decided downstream from the resolved
+ * target's symbol kind (`preEmitInheritanceEdges` → Interface = IMPLEMENTS,
+ * else EXTENDS), so every base is emitted with the same `inherits` kind here.
+ * The base lookup name is normalized to its bare simple identifier
+ * (`SomeProtocol<T>` → `SomeProtocol`, `Outer.Inner` → `Inner`) to match the
+ * V1 simple-name `findClassBindingInScope` contract.
+ */
+function synthesizeSwiftInheritanceReferences(root: SyntaxNode): CaptureMatch[] {
+  const out: CaptureMatch[] = [];
+  walkNamedTree(root, (node) => {
+    if (node.type !== 'class_declaration' && node.type !== 'protocol_declaration') return;
+    for (let i = 0; i < node.namedChildCount; i++) {
+      const child = node.namedChild(i);
+      if (child === null || child.type !== 'inheritance_specifier') continue;
+      const inheritsFrom = child.childForFieldName('inherits_from') ?? child.firstNamedChild;
+      if (inheritsFrom === null) continue;
+      const nameNode = swiftBaseTypeIdentifier(inheritsFrom);
+      if (nameNode === null) continue;
+      out.push({
+        '@reference.inherits': nodeToCapture('@reference.inherits', child),
+        '@reference.name': nodeToCapture('@reference.name', nameNode),
+      });
+    }
+  });
+  return out;
+}
+
+/** Normalize an `inherits_from` node to its bare simple identifier node.
+ *  Only a `user_type`-shaped base contributes an edge; its trailing
+ *  `type_identifier` (the actual base — see `swiftQualifiedBaseTail`) is
+ *  returned. Returns null for any other base shape (e.g. a tuple /
+ *  function-type conformance), so no edge is synthesized — matching the legacy
+ *  query's `user_type` gate. */
+function swiftBaseTypeIdentifier(inheritsFrom: SyntaxNode): SyntaxNode | null {
+  if (inheritsFrom.type === 'type_identifier') return inheritsFrom;
+  if (inheritsFrom.type !== 'user_type') return null;
+  return swiftQualifiedBaseTail(inheritsFrom);
+}
+
+/** Pre-order walk over named children (mirrors C#'s `visit`). */
 /** Synthesize a `@type-binding.constructor` for EACH clause of an
  *  if-let / guard-let optional binding:
  *    `if let u = getUser()` → one binding `u: getUser`

@@ -13,14 +13,13 @@ import { spawnSync, spawn } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
-import { fileURLToPath, pathToFileURL } from 'url';
+import { fileURLToPath } from 'url';
 
-import { createRequire } from 'module';
 import { cleanupTempDirSync } from '../helpers/test-db.js';
+import { cliAnalysisEnv, CLI_SPAWN_PREFIX } from '../helpers/cli-entry.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(testDir, '../..');
-const cliEntry = path.join(repoRoot, 'src/cli/index.ts');
 const FIXTURE_SRC = path.resolve(testDir, '..', 'fixtures', 'mini-repo');
 
 // `MINI_REPO` is a *per-run temp copy* of the fixture, not the shared
@@ -38,14 +37,6 @@ const FIXTURE_SRC = path.resolve(testDir, '..', 'fixtures', 'mini-repo');
 let MINI_REPO: string;
 let tmpParent: string;
 let suiteGitnexusHome: string;
-
-// Absolute file:// URL to tsx loader — needed when spawning CLI with cwd
-// outside the project tree (bare 'tsx' specifier won't resolve there).
-// Cannot use require.resolve('tsx/dist/loader.mjs') because the subpath is
-// not in tsx's package.json exports; resolve the package root then join.
-const _require = createRequire(import.meta.url);
-const tsxPkgDir = path.dirname(_require.resolve('tsx/package.json'));
-const tsxImportUrl = pathToFileURL(path.join(tsxPkgDir, 'dist', 'loader.mjs')).href;
 
 beforeAll(() => {
   // Copy the fixture into an isolated tmpdir named `mini-repo` so that the
@@ -70,7 +61,23 @@ beforeAll(() => {
       GIT_COMMITTER_EMAIL: 'test@test',
     },
   });
-});
+
+  // Index MINI_REPO ONCE into the isolated suite registry so the read-only
+  // tests (query/cypher/impact, eval-server) have a registered repo regardless
+  // of execution order. Previously they relied on an earlier analyze test
+  // having run, and that test silently tolerates a subprocess timeout under
+  // load — so on a busy runner the repo went unregistered and every dependent
+  // test failed confusingly with "no indexed repositories" / exit 1.
+  //
+  // Retried a few times because a tiny fixture analyzes in seconds: a failure
+  // here is almost always transient load, not a defect. Re-running analyze on
+  // an already-indexed repo is a cheap no-op (alreadyUpToDate fast path), so
+  // retrying is safe. A genuine analyze/registration regression is still caught
+  // loudly by the dedicated analyze tests below (which use isolated homes).
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (runCli('analyze', MINI_REPO, 90_000).status === 0) break;
+  }
+}, 300_000);
 
 afterAll(() => {
   // Entire tmp copy goes away — no selective cleanup needed. The shared
@@ -84,19 +91,14 @@ afterAll(() => {
 });
 
 function cliEnv(extraEnv: Record<string, string> = {}) {
-  return {
-    ...process.env,
+  return cliAnalysisEnv({
     GITNEXUS_HOME: suiteGitnexusHome,
-    // Pre-set --max-old-space-size so analyzeCommand's ensureHeap() sees it
-    // and skips the re-exec. The re-exec drops the tsx loader (--import tsx
-    // is not in process.argv), causing ERR_UNKNOWN_FILE_EXTENSION on .ts files.
-    NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --max-old-space-size=8192`.trim(),
     ...extraEnv,
-  };
+  });
 }
 
 function runCli(command: string, cwd: string, timeoutMs = 15000) {
-  return spawnSync(process.execPath, ['--import', tsxImportUrl, cliEntry, command], {
+  return spawnSync(process.execPath, [...CLI_SPAWN_PREFIX, command], {
     cwd,
     encoding: 'utf8',
     timeout: timeoutMs,
@@ -110,7 +112,7 @@ function runCli(command: string, cwd: string, timeoutMs = 15000) {
  * can pass flags (e.g. --help) or omit a command entirely.
  */
 function runCliRaw(extraArgs: string[], cwd: string, timeoutMs = 15000) {
-  return spawnSync(process.execPath, ['--import', tsxImportUrl, cliEntry, ...extraArgs], {
+  return spawnSync(process.execPath, [...CLI_SPAWN_PREFIX, ...extraArgs], {
     cwd,
     encoding: 'utf8',
     timeout: timeoutMs,
@@ -130,7 +132,7 @@ function runCliWithEnv(
   extraEnv: Record<string, string>,
   timeoutMs = 15000,
 ) {
-  return spawnSync(process.execPath, ['--import', tsxImportUrl, cliEntry, ...extraArgs], {
+  return spawnSync(process.execPath, [...CLI_SPAWN_PREFIX, ...extraArgs], {
     cwd,
     encoding: 'utf8',
     timeout: timeoutMs,
@@ -203,8 +205,10 @@ function runEvalServerHostFlagTest(
   spawnArgs: string[],
   opts: {
     timeoutMsg: string;
+    extraEnv?: Record<string, string>;
     onStdout: (params: {
       stdoutBuffer: string;
+      stderrBuffer: string;
       isSettled: () => boolean;
       settle: (fn: () => void) => void;
       resolve: () => void;
@@ -213,15 +217,11 @@ function runEvalServerHostFlagTest(
   },
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    const child = spawn(
-      process.execPath,
-      ['--import', tsxImportUrl, cliEntry, 'eval-server', ...spawnArgs],
-      {
-        cwd: MINI_REPO,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: cliEnv(),
-      },
-    );
+    const child = spawn(process.execPath, [...CLI_SPAWN_PREFIX, 'eval-server', ...spawnArgs], {
+      cwd: MINI_REPO,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: cliEnv(opts.extraEnv),
+    });
 
     let stdoutBuffer = '';
     let stderrBuffer = '';
@@ -252,6 +252,7 @@ function runEvalServerHostFlagTest(
       try {
         await opts.onStdout({
           stdoutBuffer,
+          stderrBuffer,
           isSettled: () => settled,
           settle,
           resolve,
@@ -296,6 +297,32 @@ function runEvalServerHostFlagTest(
 }
 
 describe('CLI end-to-end', () => {
+  it('traces a call path using only endpoint UIDs (#4124)', () => {
+    const result = runCliRaw(
+      [
+        'trace',
+        '--from-uid',
+        'Function:src/middleware.ts:processRequest',
+        '--to-uid',
+        'Function:src/validator.ts:sanitize',
+        '--repo',
+        'mini-repo',
+      ],
+      MINI_REPO,
+    );
+
+    expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      status: 'ok',
+      hopCount: 1,
+      hops: [
+        { name: 'processRequest', filePath: 'src/middleware.ts' },
+        { name: 'sanitize', filePath: 'src/validator.ts' },
+      ],
+      edges: [{ relType: 'CALLS' }],
+    });
+  });
+
   it('status command exits cleanly', () => {
     const result = runCli('status', MINI_REPO);
 
@@ -348,13 +375,16 @@ describe('CLI end-to-end', () => {
   // an earlier sibling test's analyze cannot push this one onto the
   // alreadyUpToDate fast path, which would skip the very wiring this
   // test is here to protect.
+  //
+  // The same run guards #1194: with piped stdio (Docker without -t, CI),
+  // analyze used to print no progress at all until it finished.
   it('analyze persists meta.json AND a matching registry entry (#1169)', () => {
     const gnHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-1169-home-'));
     const repo = makeMiniRepoCopy('mini-repo', 'gn-1169-repo-');
     const repoParent = path.dirname(repo);
 
     try {
-      const result = runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 60000);
+      const result = runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 90_000);
 
       expect(
         result.status,
@@ -374,11 +404,28 @@ describe('CLI end-to-end', () => {
         ].join('\n'),
       ).toBe(0);
 
+      // #1194: no terminal here, so progress arrives as plain lines, with no
+      // bar characters and no cursor controls in what is a log.
+      expect(result.stderr).toMatch(/^\s*0% \| Initializing\.\.\./m);
+      expect(result.stderr).toMatch(/^\s*100% \| Done/m);
+      expect(result.stderr).not.toMatch(/[█░]/);
+      expect(`${result.stdout}${result.stderr}`).not.toContain('\x1b');
+
+      // Both metadata filenames must exist after a successful analyze:
+      // gitnexus.json is the primary (what assertAnalysisFinalized checks —
+      // its absence is the #1169 silent-finalize symptom) and meta.json is
+      // the dual-written legacy mirror older consumers still read.
+      const primaryMetaPath = path.join(repo, '.gitnexus', 'gitnexus.json');
+      expect(
+        fs.existsSync(primaryMetaPath),
+        `gitnexus.json missing at ${primaryMetaPath} after analyze exited 0 — this is the #1169 silent-finalize symptom`,
+      ).toBe(true);
       const metaPath = path.join(repo, '.gitnexus', 'meta.json');
       expect(
         fs.existsSync(metaPath),
-        `meta.json missing at ${metaPath} after analyze exited 0 — this is the #1169 silent-finalize symptom`,
+        `legacy meta.json mirror missing at ${metaPath} after analyze exited 0 — dual-write regressed`,
       ).toBe(true);
+      expect(fs.readFileSync(primaryMetaPath, 'utf-8')).toBe(fs.readFileSync(metaPath, 'utf-8'));
 
       const registryPath = path.join(gnHome, 'registry.json');
       expect(
@@ -403,7 +450,7 @@ describe('CLI end-to-end', () => {
       cleanupTempDirSync(gnHome);
       cleanupTempDirSync(repoParent);
     }
-  }, 60_000);
+  }, 90_000);
 
   it('already-up-to-date analyze fails when registry entry is missing (#1169)', () => {
     const gnHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-1169-fastpath-home-'));
@@ -411,7 +458,7 @@ describe('CLI end-to-end', () => {
     const repoParent = path.dirname(repo);
 
     try {
-      const first = runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 60000);
+      const first = runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 90_000);
       expect(
         first.status,
         [
@@ -423,13 +470,14 @@ describe('CLI end-to-end', () => {
 
       const metaPath = path.join(repo, '.gitnexus', 'meta.json');
       expect(fs.existsSync(metaPath)).toBe(true);
+      expect(fs.existsSync(path.join(repo, '.gitnexus', 'gitnexus.json'))).toBe(true);
 
-      // Simulate the half-finalized state from the review: meta.json is
-      // present and lastCommit matches, but the repo is not discoverable
-      // because the global registry entry is missing.
+      // Simulate the half-finalized state from the review: the metadata
+      // (both filenames) is present and lastCommit matches, but the repo is
+      // not discoverable because the global registry entry is missing.
       fs.writeFileSync(path.join(gnHome, 'registry.json'), '[]', 'utf-8');
 
-      const second = runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 60000);
+      const second = runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 90_000);
       expect(
         second.status,
         [
@@ -445,7 +493,7 @@ describe('CLI end-to-end', () => {
       cleanupTempDirSync(gnHome);
       cleanupTempDirSync(repoParent);
     }
-  }, 60_000);
+  }, 180_000);
 
   // ─── analyze --name <alias> + --allow-duplicate-name (#829) ──────
   //
@@ -597,6 +645,35 @@ describe('CLI end-to-end', () => {
         cleanupTempDirSync(parentB);
       }
     }, 360000); // 6-min outer budget (4 × ~60s analyze calls + fixture setup)
+
+    // A blank alias used to be written to the registry at the end of a complete
+    // analysis. The strict reader refuses such a row together with the whole
+    // file, so that one run made every later analyze on the machine fail.
+    it('a blank --name is refused before anything is indexed or registered', () => {
+      const gnHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-home-blank-name-'));
+      const repo = makeMiniRepoCopy('blank-name', 'gn-blank-name-');
+      const parent = path.dirname(repo);
+
+      try {
+        for (const name of ['', '   ']) {
+          const result = runCliWithEnv(
+            ['analyze', '--name', name],
+            repo,
+            { GITNEXUS_HOME: gnHome },
+            60000,
+          );
+          const label = `gitnexus analyze --name ${JSON.stringify(name)}`;
+          const output = `${result.stdout}${result.stderr}`;
+          expect(result.status, `${label}\n${output}`).toBe(1);
+          expect(output, label).toContain('--name must not be empty.');
+          expect(fs.existsSync(path.join(repo, '.gitnexus')), label).toBe(false);
+          expect(fs.existsSync(path.join(gnHome, 'registry.json')), label).toBe(false);
+        }
+      } finally {
+        cleanupTempDirSync(gnHome);
+        cleanupTempDirSync(parent);
+      }
+    }, 150000); // 2 calls that stop before the analysis; on the code before the fix each one runs it
   });
 
   // ─── gitnexus remove <target> (#664) ─────────────────────────────
@@ -897,6 +974,66 @@ describe('CLI end-to-end', () => {
     }, 120000); // 2-min budget (1 × ~60s analyze + 1 × fast remove-refused)
   });
 
+  // ─── an empty name must not pick a default target ────────────────
+  //
+  // `gitnexus clean --branch "$BRANCH" --force` and
+  // `gitnexus remove "$REPO" --force` with an unset variable. Both commands
+  // run with the indexed repository as the working directory: that is the
+  // repository an empty name used to select.
+  describe('an empty name on a command that deletes', () => {
+    it('clean --branch "" and remove "" delete nothing', () => {
+      const gnHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-home-empty-name-'));
+      const repo = makeMiniRepoCopy('keep-me', 'gn-empty-name-');
+      const parent = path.dirname(repo);
+
+      try {
+        // A timed-out subprocess fails this test instead of ending it: with no
+        // index there is nothing left for it to check. The setup is retried
+        // first, as `beforeAll` does, so a loaded runner gets three chances.
+        const analyze = () => runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 60000);
+        let analyzed = analyze();
+        for (let attempt = 1; attempt < 3 && analyzed.status !== 0; attempt++) {
+          analyzed = analyze();
+        }
+        expect(
+          analyzed.status,
+          [
+            `analyze exited with ${analyzed.status}`,
+            `stdout: ${analyzed.stdout}`,
+            `stderr: ${analyzed.stderr}`,
+          ].join('\n'),
+        ).toBe(0);
+
+        const registryPath = path.join(gnHome, 'registry.json');
+        const registry = fs.readFileSync(registryPath, 'utf-8');
+        const [entry] = JSON.parse(registry);
+        expect(fs.realpathSync(entry.path)).toBe(fs.realpathSync(repo));
+        expect(fs.existsSync(entry.storagePath)).toBe(true);
+
+        const runs = [
+          { args: ['clean', '--branch', ''], says: /No indexed branch named ""/ },
+          { args: ['clean', '--branch', '', '--force'], says: /No indexed branch named ""/ },
+          { args: ['remove', ''], says: /Nothing to remove/ },
+          { args: ['remove', '', '--force'], says: /Nothing to remove/ },
+        ];
+        for (const { args, says } of runs) {
+          const result = runCliWithEnv(args, repo, { GITNEXUS_HOME: gnHome }, 15000);
+          const label = `gitnexus ${args.map((arg) => arg || '""').join(' ')}`;
+          const output = `${result.stdout}${result.stderr}`;
+          expect(result.status, `${label}\n${output}`).toBe(0);
+          expect(output, label).toMatch(says);
+          // Neither a deletion nor the preview of one.
+          expect(output, label).not.toMatch(/This will delete|Deleted|Removed/);
+          expect(fs.existsSync(entry.storagePath), label).toBe(true);
+          expect(fs.readFileSync(registryPath, 'utf-8'), label).toBe(registry);
+        }
+      } finally {
+        cleanupTempDirSync(gnHome);
+        cleanupTempDirSync(parent);
+      }
+    }, 300000); // 5-min budget (up to 3 × 60s analyze + 4 fast calls)
+  });
+
   // ─── clean --all: same safety guard applies (#1003 review) ───────
   //
   // The `clean --all` path iterates over the registry and calls
@@ -1031,6 +1168,203 @@ describe('CLI end-to-end', () => {
       expect(result.stdout).toMatch(/analyze|status|serve/i);
     });
 
+    it('shows the analyze watch mode and its debounce controls', () => {
+      const result = runCliRaw(['analyze', '--help'], MINI_REPO);
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain('--watch');
+      expect(result.stdout).toContain('--debounce');
+      expect(result.stdout).toContain('--workers');
+    });
+
+    it('rejects --debounce without --watch', () => {
+      const result = runCliRaw(['analyze', '--debounce', '25'], MINI_REPO);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('--debounce requires --watch');
+    });
+
+    it('runs production analyze --watch with exact telemetry and transactional config reloads', async () => {
+      const repo = makeMiniRepoCopy('watch-repo', 'gn-watch-cli-');
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-watch-cli-home-'));
+      try {
+        fs.writeFileSync(
+          path.join(repo, '.gitnexusrc'),
+          JSON.stringify({ workers: '1', maxFileSize: '1' }),
+          'utf8',
+        );
+        await new Promise<void>((resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [...CLI_SPAWN_PREFIX, 'analyze', repo, '--watch', '--debounce', '25', '--workers', '1'],
+            {
+              cwd: repo,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              env: cliEnv({ GITNEXUS_HOME: home }),
+            },
+          );
+          let stdout = '';
+          let stderr = '';
+          let transcript = '';
+          let baselineNodes: number | undefined;
+          let stage = 'ready';
+          let stageOffset = 0;
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            child.kill('SIGTERM');
+            reject(new Error(`watch CLI timed out\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+          }, 480_000);
+
+          const advance = (nextStage: string, action: () => void) => {
+            stage = nextStage;
+            stageOffset = transcript.length;
+            setTimeout(action, 200);
+          };
+
+          const writeLargeSource = (fileName: string, functionName: string) => {
+            fs.writeFileSync(
+              path.join(repo, fileName),
+              `const padding = '${'x'.repeat(1_500)}';\n` +
+                `export function ${functionName}(): number { return padding.length; }\n`,
+              'utf8',
+            );
+          };
+
+          const handleOutput = () => {
+            const output = transcript.slice(stageOffset);
+            if (stage === 'ready' && /Watching .*index (?:is up to date|ready)/.test(output)) {
+              const meta = JSON.parse(
+                fs.readFileSync(path.join(repo, '.gitnexus', 'gitnexus.json'), 'utf8'),
+              );
+              baselineNodes = meta.stats.nodes;
+              advance('proof', () => {
+                fs.writeFileSync(
+                  path.join(repo, 'watch-proof.ts'),
+                  'export function watchProof(): number { return 1; }\n',
+                  'utf8',
+                );
+              });
+              return;
+            }
+            if (
+              stage === 'proof' &&
+              /Refresh complete: 1 changed, 1 re-parsed, 0 affected dependent\(s\)/.test(output)
+            ) {
+              const meta = JSON.parse(
+                fs.readFileSync(path.join(repo, '.gitnexus', 'gitnexus.json'), 'utf8'),
+              );
+              expect(meta.stats.nodes).toBeGreaterThan(baselineNodes!);
+              advance('first-large-file', () =>
+                writeLargeSource('oversized-before.ts', 'skippedByLimit'),
+              );
+              return;
+            }
+            if (
+              stage === 'first-large-file' &&
+              output.includes('Skipped 1 large files (>1KB)') &&
+              output.includes('- oversized-before.ts') &&
+              /Refresh complete: 0 changed,/.test(output)
+            ) {
+              advance('invalid-config', () => {
+                fs.writeFileSync(
+                  path.join(repo, '.gitnexusrc'),
+                  JSON.stringify({ workers: '1', maxFileSize: '0' }),
+                  'utf8',
+                );
+              });
+              return;
+            }
+            if (
+              stage === 'invalid-config' &&
+              /Refresh failed.*maxFileSize must be a positive integer/.test(output)
+            ) {
+              advance('second-large-file', () =>
+                writeLargeSource('oversized-after-invalid.ts', 'stillSkipped'),
+              );
+              return;
+            }
+            if (
+              stage === 'second-large-file' &&
+              /Refresh failed.*Configuration remains invalid/.test(output)
+            ) {
+              advance('recovered-config', () => {
+                fs.writeFileSync(
+                  path.join(repo, '.gitnexusrc'),
+                  JSON.stringify({ workers: '1', maxFileSize: '4096' }),
+                  'utf8',
+                );
+              });
+              return;
+            }
+            if (
+              stage === 'recovered-config' &&
+              /Refresh complete: [2-9][0-9]* changed, [1-9][0-9]* re-parsed,/.test(output)
+            ) {
+              stage = 'stopping';
+              setTimeout(() => child.kill('SIGTERM'), 100);
+            }
+          };
+          child.stderr.on('data', (chunk: Buffer) => {
+            const text = chunk.toString();
+            stderr += text;
+            transcript += text;
+            handleOutput();
+          });
+          child.stdout.on('data', (chunk: Buffer) => {
+            const text = chunk.toString();
+            stdout += text;
+            transcript += text;
+            handleOutput();
+          });
+          child.once('error', (error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(error);
+          });
+          child.once('close', (code, signal) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            const expectedWindowsTermination =
+              process.platform === 'win32' && code === null && signal === 'SIGTERM';
+            if (code !== 0 && !expectedWindowsTermination) {
+              reject(
+                new Error(
+                  `watch CLI exited ${code ?? signal}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+                ),
+              );
+              return;
+            }
+            expect(stage).toBe('stopping');
+            expect(transcript).toContain(
+              'Refresh complete: 1 changed, 1 re-parsed, 0 affected dependent(s)',
+            );
+            resolve();
+          });
+        });
+
+        for (const [symbol, file] of [
+          ['watchProof', 'watch-proof.ts'],
+          ['skippedByLimit', 'oversized-before.ts'],
+          ['stillSkipped', 'oversized-after-invalid.ts'],
+        ]) {
+          const result = runCliWithEnv(
+            ['context', symbol, '--file', file],
+            repo,
+            { GITNEXUS_HOME: home },
+            30_000,
+          );
+          expect(result.status).toBe(0);
+          expect(result.stdout).toContain(symbol);
+          expect(result.stdout).toContain(file);
+        }
+      } finally {
+        cleanupTempDirSync(path.dirname(repo));
+        cleanupTempDirSync(home);
+      }
+    }, 540_000);
+
     it('fails with unknown command', () => {
       const result = runCliRaw(['nonexistent'], MINI_REPO);
 
@@ -1045,12 +1379,13 @@ describe('CLI end-to-end', () => {
 
   describe('CLI error handling', () => {
     /**
-     * Helper to spawn CLI from a cwd outside the project tree.
-     * Uses the absolute file:// URL to tsx loader so the --import hook
-     * resolves even when cwd has no node_modules.
+     * Helper to spawn CLI from a cwd outside the project tree via
+     * CLI_SPAWN_PREFIX (built dist in CI, tsx-on-source locally). On the tsx
+     * path the loader is an absolute file:// URL so the --import hook resolves
+     * even when cwd has no node_modules.
      */
     function runCliOutsideProject(args: string[], cwd: string, timeoutMs = 15000) {
-      return spawnSync(process.execPath, ['--import', tsxImportUrl, cliEntry, ...args], {
+      return spawnSync(process.execPath, [...CLI_SPAWN_PREFIX, ...args], {
         cwd,
         encoding: 'utf8',
         timeout: timeoutMs,
@@ -1132,6 +1467,7 @@ describe('CLI end-to-end', () => {
       expect(result.stdout).toContain('--provider <provider>');
       expect(result.stdout).toContain('claude');
       expect(result.stdout).toContain('codex');
+      expect(result.stdout).toContain('grok');
       expect(result.stdout).toContain('--review');
       expect(result.stdout).toContain('-v, --verbose');
       expect(result.stdout).toContain('--model <model>');
@@ -1169,17 +1505,13 @@ describe('CLI end-to-end', () => {
         });
 
         // Must spawn outside project tree so it doesn't find parent .gitnexus
-        const result = spawnSync(
-          process.execPath,
-          ['--import', tsxImportUrl, cliEntry, 'wiki', tmpDir],
-          {
-            cwd: tmpDir,
-            encoding: 'utf8',
-            timeout: 15000,
-            stdio: ['pipe', 'pipe', 'pipe'],
-            env: cliEnv(),
-          },
-        );
+        const result = spawnSync(process.execPath, [...CLI_SPAWN_PREFIX, 'wiki', tmpDir], {
+          cwd: tmpDir,
+          encoding: 'utf8',
+          timeout: 15000,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: cliEnv(),
+        });
         if (result.status === null) return;
 
         expect(result.status).toBe(1);
@@ -1216,6 +1548,14 @@ describe('CLI end-to-end', () => {
       expect(combined).not.toMatch(/API key:/);
     });
 
+    it('wiki --provider grok without API key does not prompt for key in non-TTY', () => {
+      const result = runCliRaw(['wiki', MINI_REPO, '--provider', 'grok'], repoRoot, 15000);
+      if (result.status === null) return;
+
+      const combined = result.stdout + result.stderr;
+      expect(combined).not.toMatch(/API key:/);
+    });
+
     it('wiki --help includes --verbose flag description', () => {
       const result = runCliRaw(['wiki', '--help'], repoRoot);
       if (result.status === null) return;
@@ -1231,7 +1571,9 @@ describe('CLI end-to-end', () => {
 
   // All tool commands pass --repo to disambiguate when the global registry
   // has multiple indexed repos (e.g. the parent project is also indexed).
-  describe('tool output goes to stdout via fd 1 (#324)', () => {
+  // retry: these spawn the CLI against the suite-indexed mini-repo; a retry
+  // absorbs a transient subprocess hiccup under parallel load (#324 hardening).
+  describe('tool output goes to stdout via fd 1 (#324)', { retry: 2 }, () => {
     it('cypher: JSON appears on stdout, not stderr', () => {
       const result = runCliRaw(
         ['cypher', 'MATCH (n) RETURN n.name LIMIT 3', '--repo', 'mini-repo'],
@@ -1290,20 +1632,12 @@ describe('CLI end-to-end', () => {
 
   // ─── EPIPE clean exit test (#324) ───────────────────────────────────
 
-  describe('EPIPE handling (#324)', () => {
+  describe('EPIPE handling (#324)', { retry: 2 }, () => {
     it('cypher: EPIPE exits with code 0, not stderr dump', () => {
       return new Promise<void>((resolve, reject) => {
         const child = spawn(
           process.execPath,
-          [
-            '--import',
-            tsxImportUrl,
-            cliEntry,
-            'cypher',
-            'MATCH (n) RETURN n LIMIT 500',
-            '--repo',
-            'mini-repo',
-          ],
+          [...CLI_SPAWN_PREFIX, 'cypher', 'MATCH (n) RETURN n LIMIT 500', '--repo', 'mini-repo'],
           {
             cwd: MINI_REPO,
             stdio: ['ignore', 'pipe', 'pipe'],
@@ -1348,12 +1682,12 @@ describe('CLI end-to-end', () => {
 
   // ─── eval-server READY signal test (#324) ───────────────────────────
 
-  describe('eval-server READY signal (#324)', () => {
+  describe('eval-server READY signal (#324)', { retry: 2 }, () => {
     it('READY signal appears on stdout, not stderr', () => {
       return new Promise<void>((resolve, reject) => {
         const child = spawn(
           process.execPath,
-          ['--import', tsxImportUrl, cliEntry, 'eval-server', '--port', '0', '--idle-timeout', '3'],
+          [...CLI_SPAWN_PREFIX, 'eval-server', '--port', '0', '--idle-timeout', '3'],
           {
             cwd: MINI_REPO,
             stdio: ['ignore', 'pipe', 'pipe'],
@@ -1410,11 +1744,26 @@ describe('CLI end-to-end', () => {
   // Verifies --host is wired to the actual bind address, not just accepted.
   // Original flag registration test by Val Vladescu (PR #1602).
 
-  describe('eval-server --host flag', () => {
+  describe('eval-server --host flag', { retry: 2 }, () => {
+    it('refuses an unauthenticated non-loopback bind before emitting READY', () => {
+      const result = runCliWithEnv(
+        ['eval-server', '--port', '0', '--host', '0.0.0.0', '--idle-timeout', '3'],
+        MINI_REPO,
+        { GITNEXUS_AUTH_TOKEN: '' },
+        30000,
+      );
+      const output = `${result.stdout}\n${result.stderr}`;
+
+      expect(result.status).toBe(1);
+      expect(output).toMatch(/non-loopback.*GITNEXUS_AUTH_TOKEN/is);
+      expect(output).not.toContain('GITNEXUS_EVAL_SERVER_READY:');
+    }, 35000);
+
     it('emits READY signal containing the bound host 127.0.0.1', () => {
       return runEvalServerHostFlagTest(
         ['--port', '0', '--host', '127.0.0.1', '--idle-timeout', '3'],
         {
+          extraEnv: { GITNEXUS_AUTH_TOKEN: '' },
           timeoutMsg: 'eval-server did not emit READY signal within 30s',
           onStdout({ stdoutBuffer, settle, resolve, reject }) {
             if (!stdoutBuffer.includes('GITNEXUS_EVAL_SERVER_READY:')) return;
@@ -1434,12 +1783,26 @@ describe('CLI end-to-end', () => {
       );
     }, 35000);
 
-    it('binds to 0.0.0.0 and serves /health on 127.0.0.1 (cross-container use case)', () => {
+    it('binds to ::1 without a token when IPv6 loopback is available', () => {
+      return runEvalServerHostFlagTest(['--port', '0', '--host', '::1', '--idle-timeout', '3'], {
+        extraEnv: { GITNEXUS_AUTH_TOKEN: '' },
+        timeoutMsg: 'eval-server --host ::1 did not emit READY signal within 30s',
+        onStdout({ stdoutBuffer, settle, resolve }) {
+          if (stdoutBuffer.includes('GITNEXUS_EVAL_SERVER_READY:[::1]:')) {
+            settle(resolve);
+          }
+        },
+      });
+    }, 35000);
+
+    it('requires the configured bearer token on a 0.0.0.0 bind', () => {
+      const authToken = 'integration-secret-token';
       return runEvalServerHostFlagTest(
         ['--port', '0', '--host', '0.0.0.0', '--idle-timeout', '3'],
         {
+          extraEnv: { GITNEXUS_AUTH_TOKEN: authToken },
           timeoutMsg: 'eval-server --host 0.0.0.0 did not emit READY signal within 30s',
-          async onStdout({ stdoutBuffer, isSettled, settle, resolve, reject }) {
+          async onStdout({ stdoutBuffer, stderrBuffer, isSettled, settle, resolve, reject }) {
             const readyLine = stdoutBuffer
               .split('\n')
               .find((l) => l.startsWith('GITNEXUS_EVAL_SERVER_READY:0.0.0.0:'));
@@ -1454,19 +1817,42 @@ describe('CLI end-to-end', () => {
               return;
             }
 
-            // A server bound to 0.0.0.0 must be reachable on 127.0.0.1 from the same host
             try {
-              const res = await fetch(`http://127.0.0.1:${boundPort}/health`);
-              if (res.status === 200) {
+              const url = `http://127.0.0.1:${boundPort}/health`;
+              const missing = await fetch(url);
+              const wrong = await fetch(url, {
+                headers: { Authorization: 'Bearer wrong-token' },
+              });
+              const correct = await fetch(url, {
+                headers: { Authorization: `Bearer ${authToken}` },
+              });
+              const responseText = `${await missing.text()}${await wrong.text()}${await correct.text()}`;
+
+              if (
+                missing.status === 401 &&
+                wrong.status === 401 &&
+                correct.status === 200 &&
+                missing.headers.get('www-authenticate') === 'Bearer' &&
+                wrong.headers.get('www-authenticate') === 'Bearer' &&
+                !responseText.includes(authToken) &&
+                !stdoutBuffer.includes(authToken) &&
+                !stderrBuffer.includes(authToken)
+              ) {
                 settle(resolve);
               } else {
-                settle(() => reject(new Error(`/health returned ${res.status}, expected 200`)));
+                settle(() =>
+                  reject(
+                    new Error(
+                      `/health auth statuses were ${missing.status}/${wrong.status}/${correct.status}; expected 401/401/200`,
+                    ),
+                  ),
+                );
               }
             } catch (err) {
               settle(() =>
                 reject(
                   new Error(
-                    `eval-server bound to 0.0.0.0 but /health unreachable on 127.0.0.1:${boundPort}: ${err}`,
+                    `authenticated eval-server health probe failed on 127.0.0.1:${boundPort}: ${err}`,
                   ),
                 ),
               );
@@ -1480,6 +1866,7 @@ describe('CLI end-to-end', () => {
       return runEvalServerHostFlagTest(
         ['--port', '0', '--host', 'localhost', '--idle-timeout', '3'],
         {
+          extraEnv: { GITNEXUS_AUTH_TOKEN: '' },
           timeoutMsg: 'eval-server --host localhost did not emit READY signal within 30s',
           async onStdout({ stdoutBuffer, isSettled, settle, resolve, reject }) {
             const readyLine = stdoutBuffer

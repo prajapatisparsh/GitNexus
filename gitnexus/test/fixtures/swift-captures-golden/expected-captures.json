@@ -1,99 +1,107 @@
 {
   "swift-abstract-dispatch/Sources/App.swift": {
-    "captureGroups": 9,
-    "digest": "56b82214cca3ed89312d84d6b04a48ee13cbe748ea6978e9bffa20ce46ac0930"
+    "captureGroups": 12,
+    "digest": "29e6acb3afba30eca11eb947812e834196a01dceac7eff131710405b9f5963fa"
   },
   "swift-abstract-dispatch/Sources/Repository.swift": {
-    "captureGroups": 23,
-    "digest": "c97501a445d79f137705c040e57437f6488d4c87ee80f003ec547eb45e8fc35b"
+    "captureGroups": 26,
+    "digest": "6978cdb9fc70bdba0b640d547e2fb0c4e21c96463303e91612ef30ba1597b3c4"
   },
   "swift-await-try/App.swift": {
-    "captureGroups": 13,
-    "digest": "7ba2042b0cb0a6e5c5d459dc460c509ace477b0ce97bec0cc8aaf981f320e69a"
+    "captureGroups": 15,
+    "digest": "6d3bef6d2c98dfaf64c6cb728a54aad87efcc16d7a8ce5aeb1cc2e1207b4d1a8"
   },
   "swift-await-try/Models.swift": {
-    "captureGroups": 20,
-    "digest": "59f0a1aaa2884d12ff60c615cf73b3385894afba7b2d3d0cda74ff8648802d0b"
+    "captureGroups": 21,
+    "digest": "c00efbc5b57cce03a5847b304f0956a424ccc345309c8907cd12e5c32449ced1"
   },
   "swift-call-result-binding/App.swift": {
-    "captureGroups": 7,
-    "digest": "979534a46ee420a7a5dfd6b029c9fe5d67ca1b00f3bdc5e8977d72a1c316b75d"
+    "captureGroups": 8,
+    "digest": "ae788e37585c57c13bdb29cce48a0fbd1bcdbfa91ba415bdbc675945e500919d"
   },
   "swift-call-result-binding/Models.swift": {
-    "captureGroups": 14,
-    "digest": "177c25e87bb0507385cb1da50ebb08305c83c62af637311fad53928ba1d491bc"
+    "captureGroups": 15,
+    "digest": "f192ae885ea3de848f3b93acf7672d91b0118800cb0c6513628a6c09c26fadbf"
+  },
+  "swift-callable-alternatives/App.swift": {
+    "captureGroups": 36,
+    "digest": "3720e42c769ba4f6fa2becfe55f10109e170e8ac274ce24e69b04b7b23a25a8a"
   },
   "swift-child-extends-parent/Sources/App.swift": {
-    "captureGroups": 10,
-    "digest": "19b16f002f2e10b661ada767769723ed92c6101fbf8dd895a9077c563c06946d"
+    "captureGroups": 11,
+    "digest": "4841a7a147f5cac64ed70af845534845bf34701af4bc55a6a9f02fb09ad4b716"
   },
   "swift-child-extends-parent/Sources/Child.swift": {
-    "captureGroups": 3,
-    "digest": "4af236b587337ef59887abed10892d2f179b1ad502664086d85139ee840b51fd"
+    "captureGroups": 4,
+    "digest": "6a2c35357f3efaef456f9acabaf5a068b6ac9906f83bee3afaaa005271afcbb8"
   },
   "swift-child-extends-parent/Sources/Parent.swift": {
     "captureGroups": 7,
-    "digest": "ee1086e1a0cbfc57f381401b81b2e150f422a64cd3b937f083a1fbbd85e5a27e"
+    "digest": "705670271274ef3f484a4974aba743d8871c8e0ba41afd8bcf07a48225c12880"
   },
   "swift-class-func-receiver/Service.swift": {
-    "captureGroups": 24,
-    "digest": "04431e0287afed4c37779fb8fbf1d8cbe00ff917d6512fefcec5d7da1db69de8"
+    "captureGroups": 27,
+    "digest": "5d7e5b278bdc94cc2014ebf2f8c975afb10aa80bc2e1bd62ec5559a102fc8e41"
   },
   "swift-constructor-fallback/App.swift": {
-    "captureGroups": 7,
-    "digest": "782cf85fcfe24b2baea6226f09226d23adc2bab591380bd33600cfe8509dbb83"
+    "captureGroups": 8,
+    "digest": "c5b2e7f8ea76636a45d46ecee6b44f0687fc6fe2f983bab0d98f8ce2a5c16828"
   },
   "swift-constructor-fallback/Service.swift": {
     "captureGroups": 7,
-    "digest": "685538adb8aede40f7969572a4c8ba3d491413de22798e109800a121d8d88223"
+    "digest": "083dd54d6999b18bd96ee51503d5b63957e49f981199022d27112cf9478f89e0"
   },
   "swift-constructor-type-inference/Models/Repo.swift": {
-    "captureGroups": 14,
-    "digest": "a1e1b75aa5a637bdf1e47ffd5cea61b2f6b139078db766d4926d0d99086abe34"
+    "captureGroups": 15,
+    "digest": "e5f29bb46ce39f7fcf98a53378ca00825134350afb6c81dd9fe4ff07e1201348"
   },
   "swift-constructor-type-inference/Models/User.swift": {
-    "captureGroups": 14,
-    "digest": "107563b39540473845aeafc30aae96191eae60ba56bed8d8b13dd98aaef72f0a"
+    "captureGroups": 15,
+    "digest": "349b1dc04ef00d74058c7e8e7431cd19529c77ffeac5dac76ee7fe5a4ff39f53"
   },
   "swift-constructor-type-inference/Services/App.swift": {
-    "captureGroups": 12,
-    "digest": "a9c40a2dcb51c6e6a9adbaa869183eed90a81302729d4d7a0c300084ea2978e1"
+    "captureGroups": 14,
+    "digest": "54cf81184c5017a96c983ee6c5e0e46efa99b1fd4eb67a77d911a5303094173a"
+  },
+  "swift-enum-members/Direction.swift": {
+    "captureGroups": 18,
+    "digest": "9eb1209d4e89040515e21c0efa17490c58232aa8f5f853ca210e6c1e0470d4cc"
   },
   "swift-export-visibility/App.swift": {
-    "captureGroups": 10,
-    "digest": "6be49190e8a120ed1c3c3812afaa717f60fc12dae82d4b1b7158a358c53ea75a"
+    "captureGroups": 11,
+    "digest": "a0ef5984650c2220865999fba38d0803533f1c41d9941031d2b8c25e894ae84f"
   },
   "swift-export-visibility/Visible.swift": {
     "captureGroups": 15,
-    "digest": "9531822091fc521783d6815f03ed503f8d1010289b401f6f2b2057b422de3e76"
+    "digest": "a0ef7c53a9cc19836afbe94c9bd5f32cabf1ce2756bee4e36267b5a64d1b66f0"
   },
   "swift-extension-dedup/App.swift": {
-    "captureGroups": 7,
-    "digest": "f7062b53f33ec548a2ba5836ef5507b4c662d74ac4935dc654e6f95081f6fcbd"
+    "captureGroups": 8,
+    "digest": "4c9583519283afe6f7b80261cc2105781b86ea90bae69882468a71276bbe162c"
   },
   "swift-extension-dedup/Product.swift": {
-    "captureGroups": 14,
-    "digest": "86c0c65ace3809f2f13cca1dabe54328c354923cde0e29e526542a9291a66522"
+    "captureGroups": 15,
+    "digest": "aaa046017c54533f938ec03669a80ef4b541fd32dad968ec7a339a6438f860b3"
   },
   "swift-extension-dedup/ProductExtensions.swift": {
     "captureGroups": 8,
-    "digest": "1e072eb427bb17ea1a225bcc85e0defe74297e3e0ae05c7dc9c04a7e870b0508"
+    "digest": "faa5f45d1bbad8478902814d100d776681b2e9015c7bfd519b432effdfb6f915"
   },
   "swift-field-types/App.swift": {
-    "captureGroups": 6,
-    "digest": "2cb023f94129e0bd07e1116892bad2597eb0f3aa02079deb029d5e3604311999"
+    "captureGroups": 7,
+    "digest": "a001ad8823683c4e5cf80d640f9715085e34c719ec877b9e973fb6409ff10caf"
   },
   "swift-field-types/Models.swift": {
     "captureGroups": 20,
-    "digest": "e55d0207f950d63ace5efb93551971b10e1fc6cc264e17098f006aa606d1e19c"
+    "digest": "cb40d6eee9315b77bb6f1b1f82644a3636e7ef9aa30cf5edddd55d845b832486"
   },
   "swift-for-loop-inference/App.swift": {
-    "captureGroups": 5,
-    "digest": "3b2bb68ff42fb763aaff8228fe37217ac2e49d7d318a1442e547ae5b44d98fd1"
+    "captureGroups": 6,
+    "digest": "3cc11f21b6c5b8ec712c419c289736749dd0b6e4710c2fe4de3a3f1b59a854a7"
   },
   "swift-for-loop-inference/Models.swift": {
     "captureGroups": 11,
-    "digest": "5423257303f45305269592ec1d4e64e1fcdc0aa1387f5adab5fa53a9906fc8e2"
+    "digest": "6799fe82225f3f2f256df49d7238e4f241dbe2ea8109d7095bdac1d16de132ff"
   },
   "swift-if-let-guard-let/App.swift": {
     "captureGroups": 11,
@@ -101,39 +109,47 @@
   },
   "swift-if-let-guard-let/Models.swift": {
     "captureGroups": 19,
-    "digest": "a21d2c56f0d5665da624993acbf14b2ede5aa4e2b9f161b8f9b21fc261707609"
+    "digest": "9cf6d8e36976de137d378e2822e0883c7c33a869bc6615b632ee1b7433fde89e"
   },
   "swift-implicit-imports/App.swift": {
-    "captureGroups": 7,
-    "digest": "5a423f851ee81956f48209e618c71668394e2a7312d812656a7f326233bc1387"
+    "captureGroups": 8,
+    "digest": "c2a0718ef2ef0f686a36c247bc7a37a64dbfc38f49c400dcd41462050a2e75f4"
   },
   "swift-implicit-imports/Models.swift": {
     "captureGroups": 7,
-    "digest": "9d0a738f1fdd31c1e204b20f1ccc76428f9f300eed82191da63f70799ff18f09"
+    "digest": "aff5d14d229b15b0806531ebd6db27600b358a6a6fd57a481893e702e3839eb7"
   },
   "swift-init-cross-file/User.swift": {
-    "captureGroups": 17,
-    "digest": "238af425526a62a088a1c4b3ba75c9249e375ffbeedb991c1b7481fa20e11543"
+    "captureGroups": 18,
+    "digest": "005c808719efd792c7ee8f73b863047db27ba57dd7c3c94e0e550186c4274c4e"
   },
   "swift-init-cross-file/main.swift": {
-    "captureGroups": 8,
-    "digest": "3007e4849cf77cc6cb360a1dbf70abec414a408076020f4730d01b8a80c1ddd3"
+    "captureGroups": 9,
+    "digest": "c4d442b67247406de3b1158b958f6f3e294f11c0bbb360ed32489582769a1187"
+  },
+  "swift-injected-closure-call/Caller.swift": {
+    "captureGroups": 69,
+    "digest": "6768d62722a6b173dbe953507fec53661ea6c9786a49d8edf7caedb0a3cef0e4"
+  },
+  "swift-injected-closure-call/Helpers.swift": {
+    "captureGroups": 48,
+    "digest": "6e6bfe83084bf189a7789702cfccb5fcc5753986b0de3c0d7f81fc3ae59270b2"
   },
   "swift-member-write-access/App.swift": {
-    "captureGroups": 11,
-    "digest": "43c147d979761375f88bccd980f9db2274a937a3157ecaf93ca337fa54d0ae39"
+    "captureGroups": 14,
+    "digest": "7be68b7e510fefac99c94a4ebab3eb96556a0e587155b6c82b7602705e270987"
   },
   "swift-member-write-access/Models.swift": {
-    "captureGroups": 23,
-    "digest": "e830e3dca7d6c6260181b78d4af5bc61e031bdce3a451588989f17223a5eac1c"
+    "captureGroups": 26,
+    "digest": "0eb01f35af949541bf63f781c0d23d2b890a09a858575d2d0922093657bb7661"
   },
   "swift-method-enrichment/Sources/Animal.swift": {
-    "captureGroups": 22,
-    "digest": "4b7aa00484047437a9e6af3faf12cd6a4e9575bf4dd7d6454e29f05459cf8795"
+    "captureGroups": 24,
+    "digest": "49eec3df81637274541eb67fd2a640d22ec2166a17854d3f7be179294eee1386"
   },
   "swift-method-enrichment/Sources/App.swift": {
-    "captureGroups": 10,
-    "digest": "906c1f026eb183306a19eff5fafd888fc8982434e2ab07bc886100b99653359b"
+    "captureGroups": 13,
+    "digest": "af60edc088ece4298751041cd8cb3fdf3c2a3c03f14f78fcead821b275260f7c"
   },
   "swift-multi-if-let/App.swift": {
     "captureGroups": 17,
@@ -141,90 +157,326 @@
   },
   "swift-multi-if-let/Models.swift": {
     "captureGroups": 24,
-    "digest": "0c072ac3f476a9e563190de555eeaff09a62128d9e7760912655cea9bdefbe6e"
+    "digest": "b681c53b823b275dd517d29244b8f1b70094e69159d9e49193b6d9fd117385cc"
   },
   "swift-multidir-target/Package.swift": {
-    "captureGroups": 5,
-    "digest": "7c27b1db8b34bf3e81963c29f9f51f1226c1012b7a028c6207209914412b9d5f"
+    "captureGroups": 6,
+    "digest": "b7401530c522ff647a7a1d958a35314f669d5dfad2b39578fb9866d2f2d76e58"
   },
   "swift-multidir-target/Sources/Alpha/Core/User.swift": {
     "captureGroups": 7,
-    "digest": "b5fa3ef978d5bb5322a433761891ffaa86988f805bc9d419cfa1f24e9fcffa39"
+    "digest": "a67cb60787680595b43af3fdd371ad84237e17fa7de928610a8c14e8ac062043"
   },
   "swift-multidir-target/Sources/Alpha/Entry/App.swift": {
-    "captureGroups": 7,
-    "digest": "3f5df4e88a54d05032cb00c999551cb4f41e0782616ec0cdbf353f3b80a4404d"
+    "captureGroups": 8,
+    "digest": "6670c64ae61885694d980ab798e5bab0664bf6b95727ce8a70b08749790b8052"
   },
   "swift-multidir-target/Sources/Beta/Core/User.swift": {
     "captureGroups": 7,
-    "digest": "10c5e3b4724499ce2e43f1838a516e0387f74045450560aec033e3357d99fd62"
+    "digest": "434aaaf05cc49f019807499f5f0f08a2b383dc289f3e3308a2ba37e6fdca2330"
   },
   "swift-multifolder-nopackage/Models/User.swift": {
     "captureGroups": 7,
-    "digest": "4a05d8ee43df38acb8c91ee66bd0b9c5f4ede20f1330a2977981cf431c16fb1e"
+    "digest": "356dcd75eb93636607d406e26ce0e62dfa1fe9c78dcd1f950adca304a14d3ad1"
   },
   "swift-multifolder-nopackage/Services/App.swift": {
+    "captureGroups": 8,
+    "digest": "469f895fc72297a08eb0c7ddbf7fdbb812c9296076b4797cd9262e2b7ab59a94"
+  },
+  "swift-nested-constructor-extension/Builder.swift": {
     "captureGroups": 7,
-    "digest": "7ed3ccfa724fd58d3c9e10a176101364f2a01f20a7a87f9e3d76b715e4a307d8"
+    "digest": "8e4e01966ad669ef2e8ea6fc032053540588507e75ecabe142ab5f0b35211cb2"
+  },
+  "swift-nested-constructor-extension/Standalone.swift": {
+    "captureGroups": 5,
+    "digest": "4ac71fb5f08cea3ab32a23ae41dd3bf3a215880cbb826b83d1c7427fa837d3c2"
+  },
+  "swift-nested-constructor-extension/Types.swift": {
+    "captureGroups": 11,
+    "digest": "489630892c43db4b9440e6de387d91f3b84ed82702cfffab11db2e6afcce5da1"
   },
   "swift-nested-extension/Extension.swift": {
     "captureGroups": 7,
-    "digest": "3e6dfc7895f9c257be1524e43f004497faca6f765311474fc4bcc85f1d222940"
+    "digest": "c69b554d6a1372a449198db7581a2713a1850bded67874101d3cf2faa784f646"
   },
   "swift-nested-extension/Types.swift": {
     "captureGroups": 13,
-    "digest": "16d599d9805cba59b1bb22598b09e1d25e3dd80da52a4a2c04c23581a8b65d6e"
+    "digest": "2738a4d77473a2641166b95bc1107f99afca55e9b9d4186eb102e053d378d8ab"
+  },
+  "swift-nested-packages/Core/Net/Package.swift": {
+    "captureGroups": 6,
+    "digest": "f953980204f1643bc4078cefb3c68b1964ca60c3dec5b34d985c9afc228ac0c8"
+  },
+  "swift-nested-packages/Core/Net/Sources/Net/Client.swift": {
+    "captureGroups": 6,
+    "digest": "4b8d4a7f228aea7bef1d7bb35fec7ff1e15b7767d4342dfb406691dc37494101"
+  },
+  "swift-nested-packages/Core/Net/Sources/Net/Session.swift": {
+    "captureGroups": 8,
+    "digest": "fd0c092b3087ffaab98d467079dfbb582f8607b7c52331513a1bfac84cc13a4a"
+  },
+  "swift-nested-packages/Docs/Net/Snippet.swift": {
+    "captureGroups": 6,
+    "digest": "4b8d4a7f228aea7bef1d7bb35fec7ff1e15b7767d4342dfb406691dc37494101"
+  },
+  "swift-nested-packages/Features/Login/Package.swift": {
+    "captureGroups": 6,
+    "digest": "5c61c90b6eac35feae13a8acf932b579642319a19daf1167a6e7416f9b4696c4"
+  },
+  "swift-nested-packages/Features/Login/Sources/Login/Config.swift": {
+    "captureGroups": 6,
+    "digest": "84dfcff34e31d09c0eb692a05d9cf2aad4507b1357b24c882fe4d67ce914a1ae"
+  },
+  "swift-nested-packages/Features/Login/Sources/Login/Connect.swift": {
+    "captureGroups": 9,
+    "digest": "965b487addf7ba0e65a6fec3abaad465fe359c2b8b353bf95d316fb5697df364"
+  },
+  "swift-nested-packages/Features/Login/Sources/Login/LoginFlow.swift": {
+    "captureGroups": 8,
+    "digest": "65133f32b8f3a7fb439f230b402866c0d5946a15f552c000c68c6b546bf9d985"
+  },
+  "swift-nested-packages/Features/Other/Package.swift": {
+    "captureGroups": 6,
+    "digest": "8e3383d91e40d61529efc9f05e0820014a742180b695673f93282f517559038c"
+  },
+  "swift-nested-packages/Features/Other/Sources/Net/Config.swift": {
+    "captureGroups": 6,
+    "digest": "84dfcff34e31d09c0eb692a05d9cf2aad4507b1357b24c882fe4d67ce914a1ae"
+  },
+  "swift-nested-packages/Features/Other/Sources/Net/Use.swift": {
+    "captureGroups": 8,
+    "digest": "bbb3d04da1054e094206650be5d36a5ceb0958b8d6e8660dd00e589c5df4ea58"
+  },
+  "swift-nested-tail-collision/Models.swift": {
+    "captureGroups": 15,
+    "digest": "9a2ddf867768fa6acb2d79435bd4ed03778c05f24844ed04a9496b7f27b83d76"
   },
   "swift-overload-dispatch/App.swift": {
-    "captureGroups": 7,
-    "digest": "db8515d0d61419e827767ced61b6bb1949e672b8df11c35cc96882d60f007e07"
+    "captureGroups": 8,
+    "digest": "da644f9163f61ef3ec0a000d31dd93b5f0dd11b33def9d96ffe425ff4288b922"
   },
   "swift-overload-dispatch/Repository.swift": {
     "captureGroups": 11,
-    "digest": "b5ed80965325806c715d1c3a65163b014e0bbba5ca7e2df9d7c81b084fada15e"
+    "digest": "0dadccb34bc2cc5150bc7d2ac878c2d8f6e1526738e5b5a6301161ff2fe6ae3f"
   },
   "swift-overload-dispatch/SqlRepository.swift": {
-    "captureGroups": 22,
-    "digest": "0f90013bd74e3c8ee8d040f433144c2e470bd7af391cda22171b36df90d8db86"
+    "captureGroups": 28,
+    "digest": "891d106fd673247c89ffbcaf7fe4f6103e2ed79cac09bcf5c3933385c77c287f"
   },
   "swift-parent-resolution/Sources/Models/BaseModel.swift": {
     "captureGroups": 7,
-    "digest": "f8a7f98e0df2132df1bd48efef94135214a4072cf47ac5e42e64c99da50bcaa6"
+    "digest": "0dbf9f9aff651e5231d87b31d74d0c9d37b30ad6ecdf9e1913cb0da3539bbe00"
   },
   "swift-parent-resolution/Sources/Models/Serializable.swift": {
     "captureGroups": 6,
-    "digest": "684be5a2e9d7c03c4a9ce209fe5719a776ad4fe0ed12a7a79ba64eed6f34a40e"
+    "digest": "5551bfbb93cacb230bb635880af1d87fcaffdff6c54173ff1db5aa84079cef36"
   },
   "swift-parent-resolution/Sources/Models/User.swift": {
+    "captureGroups": 10,
+    "digest": "014f2ea08b5a45692b8fbd2dc6cc3e16004908fe6aa229535f59c59c7a4c6a93"
+  },
+  "swift-property-wrappers/ambiguous/First.swift": {
+    "captureGroups": 3,
+    "digest": "2aa00c12a16527a876d54d82a461a3f6ec0fec90dff0cf9f4f9c08ac7e64ecec"
+  },
+  "swift-property-wrappers/ambiguous/Second.swift": {
+    "captureGroups": 3,
+    "digest": "2aa00c12a16527a876d54d82a461a3f6ec0fec90dff0cf9f4f9c08ac7e64ecec"
+  },
+  "swift-property-wrappers/ambiguous/Views.swift": {
+    "captureGroups": 7,
+    "digest": "c26bf1ce66f7ff4cffd4898817686dace8b4b48cb76445aefb307b0d863e5308"
+  },
+  "swift-property-wrappers/gate/FilePrivate.swift": {
+    "captureGroups": 6,
+    "digest": "032c84787abe4eca873c8d698ed50a249187180f63cd4244d702f67620560fa4"
+  },
+  "swift-property-wrappers/gate/Scoped.swift": {
+    "captureGroups": 7,
+    "digest": "d39aef30b0e4843502c7d76be3136e0e262634728d656912218f007c4bd699f0"
+  },
+  "swift-property-wrappers/gate/Scopes.swift": {
+    "captureGroups": 24,
+    "digest": "8197e5927943709f10f923088ae571a568e7efb06062162394892d17ee17b1ae"
+  },
+  "swift-property-wrappers/gate/Wrappers.swift": {
+    "captureGroups": 17,
+    "digest": "99408552d4c2dcea78e3dc59ba4471c3508f783bc0ca40c2c9d7de029e3e042c"
+  },
+  "swift-property-wrappers/generic-bounds/Models.swift": {
+    "captureGroups": 37,
+    "digest": "54dd754eac35e4136455cf65e34bcfa453dd6517b0fe3ac6f48c9d086a198850"
+  },
+  "swift-property-wrappers/generic-bounds/Views.swift": {
+    "captureGroups": 63,
+    "digest": "6d17bf03724707223dac82dc73cb5e5a28c38950bfb4749bb1e47b7a048e9025"
+  },
+  "swift-property-wrappers/imports/Conditional.swift": {
+    "captureGroups": 7,
+    "digest": "c12e4a2b2741d0ed04fdb19c1fb556334368aa82b7c3c32b4d1818a9d6d55925"
+  },
+  "swift-property-wrappers/imports/Partial.swift": {
+    "captureGroups": 7,
+    "digest": "2be75a0de12f774a58489d9c15c752f318fa25543d67b53eaf4c644918c2b8c0"
+  },
+  "swift-property-wrappers/imports/Service.swift": {
+    "captureGroups": 4,
+    "digest": "090c8f79ebd2ad89e7e9ed844159bd7b07ef7ec2840e4a5cde6d63dcda924759"
+  },
+  "swift-property-wrappers/imports/Unimported.swift": {
+    "captureGroups": 6,
+    "digest": "5c0ce21ac6eb72f426880b6d3c03c02978500abc94efa70c7d228c13be6b5fd2"
+  },
+  "swift-property-wrappers/local/Local.swift": {
+    "captureGroups": 15,
+    "digest": "ce1525d8fff44d47b37513963fca69fdb7df6fef78818b6f094687abc1d22120"
+  },
+  "swift-property-wrappers/local/Views.swift": {
+    "captureGroups": 13,
+    "digest": "6275c2724db632d77454065a05278e116cff41012cff418724500741dde4e9ce"
+  },
+  "swift-property-wrappers/modules-project/Package.swift": {
+    "captureGroups": 6,
+    "digest": "e7265ada22f8b72d523d696f38686cae63ce8ffd010d4922a99e40cbfb79c910"
+  },
+  "swift-property-wrappers/modules-project/Sources/CustomKit/Custom.swift": {
+    "captureGroups": 12,
+    "digest": "48f5d3a3dce62a2e78a20b21cde29f311df9c6b58fd68b2a5fa5085f6f3ebbc3"
+  },
+  "swift-property-wrappers/modules-project/Sources/Feature/Bad.swift": {
+    "captureGroups": 23,
+    "digest": "c038a5fce78b4191974efaf7952d850450839530f3105328595a5a132c6c3194"
+  },
+  "swift-property-wrappers/modules-project/Sources/Feature/Good.swift": {
+    "captureGroups": 15,
+    "digest": "4f6984dda7b68eafe8b4f1b11ff75becd13396a881126e6000ec8039ba846906"
+  },
+  "swift-property-wrappers/modules-project/Sources/Feature/Scoped.swift": {
+    "captureGroups": 9,
+    "digest": "79fc6aed693f26e4e56facb8d75f6b4c32eeaefd0691c0f73be8782c41d6f880"
+  },
+  "swift-property-wrappers/modules-project/Sources/Support/Models.swift": {
     "captureGroups": 8,
-    "digest": "035816ff924424620539717e70c5a9c3f771ed4b5e7e167d94ccda9bd8abad7b"
+    "digest": "a18b48a189fb2d51efca798bad38c8dae974fa3ac88762909f3a68b0b8fd0ee0"
+  },
+  "swift-property-wrappers/nested-conditions/Service.swift": {
+    "captureGroups": 3,
+    "digest": "5c2d22b924689b75a10edb660c6e7d717561539e2dab12e61f5cd3a504f5a3d9"
+  },
+  "swift-property-wrappers/nested-conditions/Views.swift": {
+    "captureGroups": 28,
+    "digest": "f6a44a90349879837d167416c8e2ae11b1f28e48381672dd10b7f51eda44b648"
+  },
+  "swift-property-wrappers/operands/Bad.swift": {
+    "captureGroups": 116,
+    "digest": "287ad0bb86528990baf0940c165497eb3e3b54ac99d5e968b9bd560993baace1"
+  },
+  "swift-property-wrappers/operands/Collection.swift": {
+    "captureGroups": 17,
+    "digest": "4dc428e54f7c450e5f4ed0f7ec3c15f2ebe2cbd24c6ac7064a5e17f0050b88c2"
+  },
+  "swift-property-wrappers/operands/EscapedImport.swift": {
+    "captureGroups": 8,
+    "digest": "673228f8e840377dcd3cc6a983877f740467710098aec8a81fe569575b8c6b43"
+  },
+  "swift-property-wrappers/operands/Good.swift": {
+    "captureGroups": 66,
+    "digest": "9be9c973f61ddee9ad82c28d71c7606c8616a8ef6aa9dbd6fba8a29f238461b8"
+  },
+  "swift-property-wrappers/operands/Models.swift": {
+    "captureGroups": 33,
+    "digest": "7b3766e4238af910b5f7a837159ad60386af40813b50d1bdc226e91551bd6011"
+  },
+  "swift-property-wrappers/qualifier/Types.swift": {
+    "captureGroups": 17,
+    "digest": "969057b36f0830d8eb49e1e4d22cd12be6438532937e6b08c60abf8a6b8b21dc"
+  },
+  "swift-property-wrappers/qualifier/Views.swift": {
+    "captureGroups": 13,
+    "digest": "e030ed15a8fc8bc669df590eba327d002923032fc85ef05420abd8fe6f0238ec"
+  },
+  "swift-property-wrappers/sort-access/Model.swift": {
+    "captureGroups": 21,
+    "digest": "d45a1ad8668dd36191db60c7b33e243489d5ac063594eebae854bd961d5e41df"
+  },
+  "swift-property-wrappers/sort-access/Views.swift": {
+    "captureGroups": 44,
+    "digest": "0d4f225ba9f1869f3fc9bb26cd23656241892b7daba1cee3abd1d22e6d8d1ef8"
+  },
+  "swift-property-wrappers/visibility/One.swift": {
+    "captureGroups": 9,
+    "digest": "c19e8173404b1d1fa4dce16dc20285ab3ef2dd93427dbccb8e7e3a46b0ac8040"
+  },
+  "swift-property-wrappers/visibility/Scopes.swift": {
+    "captureGroups": 25,
+    "digest": "ef7cf5927dadd62f50095ab060f8f2f9bb991f041b02197689eacf73c6f26905"
+  },
+  "swift-protocol-extension-implicit-self/AUnrelated.swift": {
+    "captureGroups": 33,
+    "digest": "2df68574e940bc9d384517dc8ab845525e05a0cd8612973360e4c5c2619622dc"
+  },
+  "swift-protocol-extension-implicit-self/Scenario.swift": {
+    "captureGroups": 23,
+    "digest": "e0713e3117f5c668b2a96fde7c1e62457e433b9072b8ed4ad9b96af501f0cf39"
+  },
+  "swift-protocol-extension-implicit-self/Support.swift": {
+    "captureGroups": 41,
+    "digest": "60b645833f81961448817fad0c4c5431b0cb2d19e5d37aa711a65aa600e7438d"
+  },
+  "swift-protocol-property/Repository.swift": {
+    "captureGroups": 7,
+    "digest": "28e5a3c93f0dc2c0f940a6def1491d4a339e86fdc71858ecd61f4aea372afd6a"
+  },
+  "swift-qualified-base/Sources/Derived.swift": {
+    "captureGroups": 4,
+    "digest": "39e6ba35775ce624d1fb982204d2e2f0fcbbaf3046e317242602d9f245eb5a9d"
+  },
+  "swift-qualified-base/Sources/Outer.swift": {
+    "captureGroups": 9,
+    "digest": "0c6af8f37f15553ed2d6199689994606ae580026e7a608d534cea5834021c89d"
   },
   "swift-return-type-inference/App.swift": {
-    "captureGroups": 21,
-    "digest": "ec0a14090e0240bdd52a955cf7c95c2bc994085ca1482911dd882c5cdaa17c81"
+    "captureGroups": 23,
+    "digest": "6e342715fd1d2fa576a713fdf3bdd4f1367566182442b8398f6b35b861946a8d"
   },
   "swift-return-type-inference/Models.swift": {
-    "captureGroups": 27,
-    "digest": "3d1a5a4fe1deb91dc2ba74f71e7bc0b42dbe1dde3b374891fbb3fcf8d265f3a8"
+    "captureGroups": 29,
+    "digest": "1616d99b6c529274c0fe33645b58c69a507162353de96694d90d7539e6c69569"
   },
   "swift-return-type/App.swift": {
-    "captureGroups": 7,
-    "digest": "979534a46ee420a7a5dfd6b029c9fe5d67ca1b00f3bdc5e8977d72a1c316b75d"
+    "captureGroups": 8,
+    "digest": "ae788e37585c57c13bdb29cce48a0fbd1bcdbfa91ba415bdbc675945e500919d"
   },
   "swift-return-type/Models.swift": {
-    "captureGroups": 18,
-    "digest": "dcb5562e378f8672c85ade10d2dc38b499af2cc02efeb4c0f80ac8ce83ce7d02"
+    "captureGroups": 21,
+    "digest": "f3daaadcce524d8c44ef4077bb858a1124e3f9ef9525d5c84fb1288f79e97c4a"
   },
   "swift-self-this-resolution/Sources/Models/Repo.swift": {
     "captureGroups": 7,
-    "digest": "2f104d81deb40413f23cec9ed5e1e11585cd7075c101158fc95ed3c44cb7e778"
+    "digest": "44f6a8907accee7b3dfc6d35de6a70d3e8a154e1bc602f8545aec3bcd2f9af9c"
   },
   "swift-self-this-resolution/Sources/Models/User.swift": {
     "captureGroups": 11,
-    "digest": "c0c8e583896b1d9c889b43682d53b0d6b8194f54a27ae16a4d89a5ad79354fdc"
+    "digest": "133a8a1186742b19b7408703262fed82ebdf2aa48b9728ae78aa3b26b5b06428"
+  },
+  "swift-xcode-targets/App/AppMain.swift": {
+    "captureGroups": 8,
+    "digest": "31be46b8eefb24ae279b136de3a3d90303a06a3adcb6dc748b515cf176fade38"
+  },
+  "swift-xcode-targets/App/Config.swift": {
+    "captureGroups": 6,
+    "digest": "84dfcff34e31d09c0eb692a05d9cf2aad4507b1357b24c882fe4d67ce914a1ae"
+  },
+  "swift-xcode-targets/Widget/Config.swift": {
+    "captureGroups": 6,
+    "digest": "84dfcff34e31d09c0eb692a05d9cf2aad4507b1357b24c882fe4d67ce914a1ae"
+  },
+  "swift-xcode-targets/Widget/WidgetMain.swift": {
+    "captureGroups": 8,
+    "digest": "1dd3dd883196db9b313447cffaf0520640ec1de7fef68034b4058ea51f024bcd"
   },
   "synthetic:dao-20": {
-    "captureGroups": 321,
-    "digest": "abd793dd5a0196a9795ff62cee1b1b0905e69ea45092b6efd0decdc9bc84270c"
+    "captureGroups": 361,
+    "digest": "56dde1e182164a4ad86de0254e7b683596d9b0340ec941fc09cdff598f16c6dc"
   }
 }

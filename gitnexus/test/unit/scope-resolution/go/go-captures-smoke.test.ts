@@ -63,6 +63,73 @@ func main() {
     expect(tags).toContain('@reference.write');
   });
 
+  // #2782: a selector in CALLEE position is MARKED, not dropped. The capture
+  // layer cannot tell `h.dep.Work()` dispatching through a method from the same
+  // syntax dispatching through a `Work func() error` struct field — only the
+  // resolved tail's kind can, so the position is recorded and edge emission
+  // decides. Dropping the site here deleted the func-typed field's only read.
+  it('marks a member call callee as callee-position instead of dropping the read', () => {
+    const src = `
+package main
+
+type Dep struct{ Work func() error }
+type Host struct{ dep *Dep }
+
+func (h *Host) Run() error {
+	f := h.dep.Work
+	_ = f
+	return h.dep.Work()
+}
+`;
+    const reads = emitGoScopeCaptures(src, 'main.go')
+      .filter((m) => m['@reference.read'] !== undefined)
+      .map((m) => ({
+        text: m['@reference.read']!.text,
+        calleePosition: m['@reference.callee-position'] !== undefined,
+      }));
+    // Four reads, in source order: the method VALUE's inner `h.dep` and outer
+    // `h.dep.Work` (neither in callee position), then the CALL's inner `h.dep`
+    // and its outer `h.dep.Work` — the only one in callee position.
+    expect(reads).toEqual([
+      { text: 'h.dep', calleePosition: false },
+      { text: 'h.dep.Work', calleePosition: false },
+      { text: 'h.dep', calleePosition: false },
+      { text: 'h.dep.Work', calleePosition: true },
+    ]);
+  });
+
+  it('emits every name from multi-name const, var, and field declarations', () => {
+    const src = `
+package main
+
+const X, Y,Z,A,B = 1, 2,3,4,5
+var a, b int
+var (
+  c, d string
+)
+const (
+  C, D = 3, 4
+)
+type Point struct { X, y int }
+`;
+    const matches = emitGoScopeCaptures(src, 'main.go');
+
+    const constNames = matches
+      .filter((m) => m['@declaration.const'] !== undefined)
+      .map((m) => m['@declaration.name']!.text);
+    expect(constNames.sort()).toEqual(['A', 'B', 'C', 'D', 'X', 'Y', 'Z']);
+
+    const variableNames = matches
+      .filter((m) => m['@declaration.variable'] !== undefined)
+      .map((m) => m['@declaration.name']!.text);
+    expect(variableNames.sort()).toEqual(['a', 'b', 'c', 'd']);
+
+    const fieldNames = matches
+      .filter((m) => m['@declaration.field'] !== undefined)
+      .map((m) => m['@declaration.name']!.text);
+    expect(fieldNames.sort()).toEqual(['X', 'y']);
+  });
+
   // ── Edge shapes the #1915 captured-node refactor reasons about but no
   //    lang-resolution fixture exercises (issue #1848 follow-up U2). ──
 
@@ -86,11 +153,11 @@ func main() {
     const matches = emitGoScopeCaptures(src, 'main.go');
     // The closure is still captured as a @scope.function...
     expect(matches.some((m) => m['@scope.function']?.text.startsWith('func()'))).toBe(true);
-    // ...and the method's receiver self-binding is synthesized (name + pointer-stripped type)...
+    // ...and the method's receiver self-binding is synthesized with its raw pointer shape...
     const selves = matches.filter((m) => m['@type-binding.self'] !== undefined);
     expect(selves).toHaveLength(1); // exactly one — from the method, not the closure
     expect(selves[0]!['@type-binding.name']?.text).toBe('u');
-    expect(selves[0]!['@type-binding.type']?.text).toBe('User');
+    expect(selves[0]!['@type-binding.type']?.text).toBe('*User');
   });
 
   it('does not drop a var-form type assertion binding', () => {
@@ -150,6 +217,36 @@ func main() { fmt.Println() }
     expect(sources).toEqual(['fmt']);
   });
 
+  it('does not mark a bare generic constructor as package-qualified', () => {
+    const src = `
+package main
+
+type Box[T any] struct{}
+
+func main() { _ = Box[int]{} }
+`;
+    const refs = emitGoScopeCaptures(src, 'main.go').filter(
+      (m) => m['@reference.call.constructor'] !== undefined,
+    );
+    expect(refs.some((m) => m['@reference.name']?.text === 'Box')).toBe(true);
+    expect(refs.some((m) => m['@reference.qualified-name'] !== undefined)).toBe(false);
+  });
+
+  it('keeps the written spelling for a package-qualified generic constructor', () => {
+    const src = `
+package main
+
+import "example.com/models"
+
+func main() { _ = models.Box[int]{} }
+`;
+    const box = emitGoScopeCaptures(src, 'main.go').find(
+      (m) => m['@reference.call.constructor'] !== undefined && m['@reference.name']?.text === 'Box',
+    );
+    expect(box).toBeDefined();
+    expect(box!['@reference.qualified-name']?.text).toBe('models.Box[int]');
+  });
+
   it('captures a generic function declaration', () => {
     const src = `
 package main
@@ -161,5 +258,48 @@ func Map[T any](x T) T { return x }
     );
     expect(decl).toBeDefined();
     expect(decl!['@declaration.name']?.text).toBe('Map');
+  });
+
+  it('expands grouped named return types into separate return values', () => {
+    const src = `
+package main
+
+type Pairer interface {
+  Pair() (a, b int)
+}
+`;
+    const matches = emitGoScopeCaptures(src, 'main.go');
+    const pairDecl = matches.find(
+      (m) => m['@declaration.method'] !== undefined && m['@declaration.name']?.text === 'Pair',
+    );
+
+    expect(pairDecl?.['@declaration.return-type']?.text).toBe('(int, int)');
+  });
+
+  it('captures interface method return signatures for structural matching', () => {
+    const src = `
+package main
+
+type Shapes interface {
+  Touch()
+  Close() error
+  Pair() (int, error)
+  NamedPair() (a, b int)
+}
+`;
+    const methods = emitGoScopeCaptures(src, 'main.go')
+      .filter((m) => m['@declaration.method'] !== undefined)
+      .map((m) => ({
+        name: m['@declaration.name']?.text,
+        returns: m['@declaration.return-type']?.text,
+      }))
+      .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+
+    expect(methods).toEqual([
+      { name: 'Close', returns: 'error' },
+      { name: 'NamedPair', returns: '(int, int)' },
+      { name: 'Pair', returns: '(int, error)' },
+      { name: 'Touch', returns: undefined },
+    ]);
   });
 });

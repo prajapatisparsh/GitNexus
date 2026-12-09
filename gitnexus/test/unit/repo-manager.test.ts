@@ -12,13 +12,31 @@ import { _captureLogger } from '../../src/core/logger.js';
 import {
   getStoragePath,
   getStoragePaths,
+  branchSlug,
+  resolveBranchPlacement,
+  saveMeta,
+  loadMeta,
+  hasIndex,
+  loadRepo,
+  findRepo,
+  reconcileMetadataFiles,
+  AnalysisNotFinalizedError,
+  INDEX_METADATA_FILE,
   ensureGitNexusIgnored,
   readRegistry,
+  readRegistryStrict,
+  getGlobalRegistryPath,
   loadCLIConfig,
   registerRepo,
+  unregisterRepo,
+  removeBranchIndex,
+  adoptFlatBranchLabel,
   listRegisteredRepos,
   resolveRegistryEntry,
+  findRegistryEntryByName,
   canonicalizePath,
+  registryPathEquals,
+  cloneDirBelongsToEntry,
   assertSafeStoragePath,
   RegistryNameCollisionError,
   RegistryNotFoundError,
@@ -27,8 +45,10 @@ import {
   type RegistryEntry,
   type RepoMeta,
 } from '../../src/storage/repo-manager.js';
+import { acquireIndexLock } from '../../src/storage/index-lock.js';
 import { parseRepoNameFromUrl, getInferredRepoName } from '../../src/storage/git.js';
-import { execSync } from 'child_process';
+import { compareCodeUnits } from '../../src/lib/utils.js';
+import { execFileSync, execSync } from 'child_process';
 import { createTempDir } from '../helpers/test-db.js';
 
 // ─── getStoragePath ──────────────────────────────────────────────────
@@ -54,13 +74,509 @@ describe('getStoragePaths', () => {
     const paths = getStoragePaths('/home/user/project');
     expect(paths.storagePath).toContain('.gitnexus');
     expect(paths.lbugPath).toContain('lbug');
-    expect(paths.metaPath).toContain('meta.json');
+    expect(paths.metaPath).toContain('gitnexus.json');
   });
 
   it('all paths are under storagePath', () => {
     const paths = getStoragePaths('/home/user/project');
     expect(paths.lbugPath.startsWith(paths.storagePath)).toBe(true);
     expect(paths.metaPath.startsWith(paths.storagePath)).toBe(true);
+  });
+
+  // ─── #2106: branch-scoped paths ──────────────────────────────────────
+
+  it('no/empty branch returns the flat layout (byte-identical)', () => {
+    const flat = getStoragePaths('/home/user/project');
+    const explicitEmpty = getStoragePaths('/home/user/project', '');
+    expect(explicitEmpty.storagePath).toBe(flat.storagePath);
+    expect(explicitEmpty.lbugPath).toBe(flat.lbugPath);
+    expect(explicitEmpty.metaPath).toBe(flat.metaPath);
+    expect(path.basename(flat.lbugPath)).toBe('lbug');
+    expect(path.dirname(flat.lbugPath)).toBe(flat.storagePath);
+  });
+
+  it('a branch scopes lbug/meta under branches/<slug> but keeps storagePath flat', () => {
+    const flat = getStoragePaths('/home/user/project');
+    const branched = getStoragePaths('/home/user/project', 'feature/login');
+    // storagePath stays flat so shared content-addressed caches are shared.
+    expect(branched.storagePath).toBe(flat.storagePath);
+    const expectedDir = path.join(flat.storagePath, 'branches', branchSlug('feature/login'));
+    expect(path.dirname(branched.lbugPath)).toBe(expectedDir);
+    expect(path.dirname(branched.metaPath)).toBe(expectedDir);
+    expect(path.basename(branched.lbugPath)).toBe('lbug');
+    expect(path.basename(branched.metaPath)).toBe('gitnexus.json');
+  });
+});
+
+// ─── Index ownership lookup ─────────────────────────────────────────
+
+describe('index ownership lookup', () => {
+  let workspace: Awaited<ReturnType<typeof createTempDir>>;
+
+  beforeEach(async () => {
+    workspace = await createTempDir('gitnexus-index-ownership-');
+  });
+
+  afterEach(async () => {
+    await workspace.cleanup();
+  });
+
+  it('does not resolve an indexed parent directory as a child Git repository', async () => {
+    const childRepo = path.join(workspace.dbPath, 'child-repo');
+    const childSource = path.join(childRepo, 'src');
+    const parentStorage = getStoragePaths(workspace.dbPath).storagePath;
+    await fs.mkdir(childSource, { recursive: true });
+    execSync('git init', { cwd: childRepo, stdio: 'ignore' });
+    await saveMeta(parentStorage, {
+      repoPath: workspace.dbPath,
+      storagePath: parentStorage,
+      lastCommit: '',
+      indexedAt: new Date(0).toISOString(),
+    });
+
+    await expect(findRepo(childSource)).resolves.toBeNull();
+  });
+
+  it('rejects foreign metadata, while preserving metadata-only owned slots for clean', async () => {
+    const repoPath = path.join(workspace.dbPath, 'repo');
+    const storagePath = getStoragePaths(repoPath).storagePath;
+    await fs.mkdir(repoPath, { recursive: true });
+    await saveMeta(storagePath, {
+      repoPath: path.join(workspace.dbPath, 'other-repo'),
+      storagePath,
+      lastCommit: '',
+      indexedAt: new Date(0).toISOString(),
+    });
+
+    await expect(loadRepo(repoPath)).resolves.toBeNull();
+    await expect(hasIndex(repoPath)).resolves.toBe(false);
+
+    await saveMeta(storagePath, {
+      repoPath,
+      storagePath,
+      lastCommit: '',
+      indexedAt: new Date(0).toISOString(),
+    });
+
+    await expect(loadRepo(repoPath)).resolves.toMatchObject({ repoPath, storagePath });
+    await expect(hasIndex(repoPath)).resolves.toBe(false);
+  });
+});
+
+// ─── branchSlug (#2106) ──────────────────────────────────────────────
+
+describe('branchSlug (#2106)', () => {
+  it('is deterministic for the same ref', () => {
+    expect(branchSlug('feature/x')).toBe(branchSlug('feature/x'));
+  });
+
+  it('avoids the feature/x vs feature_x collision', () => {
+    expect(branchSlug('feature/x')).not.toBe(branchSlug('feature_x'));
+  });
+
+  it('keeps a readable, filesystem-safe prefix', () => {
+    const slug = branchSlug('feature/login');
+    expect(slug.startsWith('feature_login-')).toBe(true);
+    // No path separators or unsafe characters.
+    expect(slug).not.toContain('/');
+    expect(/^[A-Za-z0-9._-]+$/.test(slug)).toBe(true);
+  });
+
+  it('contains adversarial / traversal branch names to a single safe segment', () => {
+    // branchSlug feeds getStoragePaths directly on the server path (the MCP
+    // `branch` param is NOT gated by validateBranchName), so containment must
+    // hold for hostile inputs. A `..` substring inside a longer name is
+    // harmless; only a standalone `..` segment traverses, and sanitizeRepoName
+    // collapses separators so that can never happen.
+    const base = path.join('/repo', '.gitnexus', 'branches');
+    for (const payload of ['../..', '../../etc/passwd', '..', '...', '/abs/path', 'x y']) {
+      const slug = branchSlug(payload);
+      expect(slug, payload).toMatch(/^[A-Za-z0-9._-]+$/);
+      expect(slug, payload).not.toContain('/');
+      // path.join keeps the result a direct child of the branches dir.
+      expect(path.dirname(path.join(base, slug)), payload).toBe(base);
+    }
+  });
+});
+
+// ─── resolveBranchPlacement (#2106 KTD2) ─────────────────────────────
+// Since #2354 only explicit `--branch` runs consult this (a plain analyze
+// always targets the flat workspace slot); these cases pin the explicit-run
+// contract.
+
+describe('resolveBranchPlacement (#2106)', () => {
+  let tmpRepo: Awaited<ReturnType<typeof createTempDir>>;
+
+  beforeEach(async () => {
+    tmpRepo = await createTempDir('gitnexus-branch-placement-');
+  });
+
+  afterEach(async () => {
+    await tmpRepo.cleanup();
+  });
+
+  const baseMeta = (branch?: string): RepoMeta => ({
+    repoPath: tmpRepo.dbPath,
+    lastCommit: 'abc123',
+    indexedAt: new Date(0).toISOString(),
+    ...(branch ? { branch } : {}),
+  });
+
+  it('null label (detached HEAD / non-git) → flat', async () => {
+    expect(await resolveBranchPlacement(tmpRepo.dbPath, null)).toEqual({});
+  });
+
+  it('fresh repo with no flat index → flat (claims primary)', async () => {
+    expect(await resolveBranchPlacement(tmpRepo.dbPath, 'main')).toEqual({});
+  });
+
+  it('legacy flat index without a recorded branch → flat (adopts)', async () => {
+    const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+    await saveMeta(storagePath, baseMeta());
+    expect(await resolveBranchPlacement(tmpRepo.dbPath, 'feature')).toEqual({});
+  });
+
+  it('label equal to the recorded primary → flat', async () => {
+    const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+    await saveMeta(storagePath, baseMeta('main'));
+    expect(await resolveBranchPlacement(tmpRepo.dbPath, 'main')).toEqual({});
+  });
+
+  it('explicit label differing from the recorded flat branch → its own sub-directory', async () => {
+    const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+    await saveMeta(storagePath, baseMeta('main'));
+    expect(await resolveBranchPlacement(tmpRepo.dbPath, 'feature')).toEqual({ branch: 'feature' });
+  });
+
+  it('empty-string flatMeta.branch is not trusted → flat (R5)', async () => {
+    const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+    await saveMeta(storagePath, { ...baseMeta(), branch: '' });
+    expect(await resolveBranchPlacement(tmpRepo.dbPath, 'feature')).toEqual({});
+  });
+
+  it('non-string flatMeta.branch (corrupt) is not trusted → flat (R5)', async () => {
+    const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+    // Simulate a hand-edited/corrupt meta where branch is a number.
+    await saveMeta(storagePath, { ...baseMeta(), branch: 42 as unknown as string });
+    expect(await resolveBranchPlacement(tmpRepo.dbPath, 'feature')).toEqual({});
+  });
+});
+
+// ─── saveMeta: dual-write + collision-safe tmp (review fix, F2/F8) ──────
+
+describe('saveMeta dual-write', () => {
+  let tmpRepo: Awaited<ReturnType<typeof createTempDir>>;
+
+  beforeEach(async () => {
+    tmpRepo = await createTempDir('gitnexus-savemeta-dualwrite-');
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await tmpRepo.cleanup();
+  });
+
+  const meta: RepoMeta = {
+    repoPath: '/some/repo',
+    lastCommit: 'abc123',
+    indexedAt: new Date(0).toISOString(),
+  };
+
+  it('writes identical content to gitnexus.json and legacy meta.json', async () => {
+    const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+    await saveMeta(storagePath, meta);
+
+    const primary = await fs.readFile(path.join(storagePath, 'gitnexus.json'), 'utf-8');
+    const legacy = await fs.readFile(path.join(storagePath, 'meta.json'), 'utf-8');
+    expect(JSON.parse(primary)).toEqual(meta);
+    expect(JSON.parse(legacy)).toEqual(meta);
+  });
+
+  it('round-trips scope extraction failure metadata through the production writer', async () => {
+    const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+    const withFailures: RepoMeta = {
+      ...meta,
+      scopeExtractionReceipt: 1,
+      scopeExtractionFailures: {
+        total: 3,
+        paths: ['src/a.ts', 'src/b.ts'],
+        truncated: true,
+      },
+    };
+
+    await saveMeta(storagePath, withFailures);
+
+    expect(await loadMeta(storagePath)).toMatchObject({
+      scopeExtractionReceipt: 1,
+      scopeExtractionFailures: {
+        total: 3,
+        paths: ['src/a.ts', 'src/b.ts'],
+        truncated: true,
+      },
+    });
+  });
+
+  it('leaves no stray tmp files behind after a successful write', async () => {
+    const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+    await saveMeta(storagePath, meta);
+
+    const entries = await fs.readdir(storagePath);
+    expect(entries.filter((f) => f.includes('.tmp.'))).toEqual([]);
+  });
+
+  it('two concurrent saveMeta calls on the same directory both succeed (no tmp-name collision)', async () => {
+    const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+
+    const results = await Promise.allSettled([
+      saveMeta(storagePath, { ...meta, lastCommit: 'writerA' }),
+      saveMeta(storagePath, { ...meta, lastCommit: 'writerB' }),
+    ]);
+
+    expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled']);
+  });
+
+  it('a legacy meta.json write failure is logged and does not fail the caller', async () => {
+    const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+    const realOpen = fs.open;
+    // Fail only the write whose tmp path is for the legacy file.
+    vi.spyOn(fs, 'open').mockImplementation(
+      async (filePath: Parameters<typeof fs.open>[0], ...rest) => {
+        if (String(filePath).includes(`${path.sep}meta.json.tmp.`)) {
+          const err = new Error('simulated legacy-write failure') as NodeJS.ErrnoException;
+          err.code = 'EACCES';
+          throw err;
+        }
+        return realOpen(filePath, ...rest);
+      },
+    );
+
+    const cap = _captureLogger();
+    try {
+      await expect(saveMeta(storagePath, meta)).resolves.not.toThrow();
+
+      const primary = await fs.readFile(path.join(storagePath, 'gitnexus.json'), 'utf-8');
+      expect(JSON.parse(primary)).toEqual(meta);
+      await expect(fs.readFile(path.join(storagePath, 'meta.json'), 'utf-8')).rejects.toThrow();
+
+      expect(
+        cap
+          .records()
+          .some((r) => r.level === 40 && String(r.msg ?? '').includes('legacy meta.json mirror')),
+      ).toBe(true);
+    } finally {
+      cap.restore();
+    }
+  });
+});
+
+// ─── AnalysisNotFinalizedError message names the checked file (F10) ─────
+
+describe('AnalysisNotFinalizedError diagnostic', () => {
+  it("the 'meta' variant names the file assertAnalysisFinalized actually checks", () => {
+    const err = new AnalysisNotFinalizedError(
+      '/repo',
+      '/repo/.gitnexus',
+      'meta',
+      '/home/user/.gitnexus/registry.json',
+    );
+    // Built from INDEX_METADATA_FILE so a future rename can't silently desync
+    // the diagnostic from the check again (#1169 misdirection regression).
+    expect(err.message).toContain(INDEX_METADATA_FILE);
+    expect(err.message).toContain(path.join('/repo/.gitnexus', INDEX_METADATA_FILE));
+  });
+});
+
+// ─── loadMeta: strict legacy fallback (review fix, F4) ──────────────────
+
+describe('loadMeta strict fallback', () => {
+  let tmpRepo: Awaited<ReturnType<typeof createTempDir>>;
+  let storagePath: string;
+
+  beforeEach(async () => {
+    tmpRepo = await createTempDir('gitnexus-loadmeta-fallback-');
+    storagePath = getStoragePaths(tmpRepo.dbPath).storagePath;
+    await fs.mkdir(storagePath, { recursive: true });
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await tmpRepo.cleanup();
+  });
+
+  const meta: RepoMeta = {
+    repoPath: '/some/repo',
+    lastCommit: 'abc123',
+    indexedAt: new Date(0).toISOString(),
+  };
+
+  it('reads gitnexus.json directly when present', async () => {
+    await fs.writeFile(path.join(storagePath, 'gitnexus.json'), JSON.stringify(meta));
+    await expect(loadMeta(storagePath)).resolves.toEqual(meta);
+  });
+
+  it('falls back to legacy meta.json when gitnexus.json is absent (ENOENT)', async () => {
+    await fs.writeFile(path.join(storagePath, 'meta.json'), JSON.stringify(meta));
+    await expect(loadMeta(storagePath)).resolves.toEqual(meta);
+  });
+
+  it('returns null (NOT legacy content) when gitnexus.json is corrupt', async () => {
+    // Pre-fix behavior silently resurrected the stale legacy baseline here,
+    // masking the corruption; post-fix a corrupt primary forces the same safe
+    // full-rebuild path a missing index would.
+    await fs.writeFile(path.join(storagePath, 'gitnexus.json'), '{ not valid json');
+    await fs.writeFile(path.join(storagePath, 'meta.json'), JSON.stringify(meta));
+    await expect(loadMeta(storagePath)).resolves.toBeNull();
+  });
+
+  it('returns null (NOT legacy content) when gitnexus.json read fails with EACCES', async () => {
+    await fs.writeFile(path.join(storagePath, 'gitnexus.json'), JSON.stringify(meta));
+    await fs.writeFile(path.join(storagePath, 'meta.json'), JSON.stringify(meta));
+
+    const realReadFile = fs.readFile;
+    vi.spyOn(fs, 'readFile').mockImplementation(async (...args: Parameters<typeof fs.readFile>) => {
+      if (String(args[0]).endsWith('gitnexus.json')) {
+        const err = new Error('permission denied') as NodeJS.ErrnoException;
+        err.code = 'EACCES';
+        throw err;
+      }
+      return realReadFile(...args);
+    });
+
+    await expect(loadMeta(storagePath)).resolves.toBeNull();
+  });
+
+  it('returns null when neither file exists', async () => {
+    await expect(loadMeta(storagePath)).resolves.toBeNull();
+  });
+});
+
+// ─── reconcileMetadataFiles: stale-shadow regression (review fix, F3) ───
+
+describe('reconcileMetadataFiles stale-shadow regression', () => {
+  let tmpRepo: Awaited<ReturnType<typeof createTempDir>>;
+  let storagePath: string;
+
+  beforeEach(async () => {
+    tmpRepo = await createTempDir('gitnexus-reconcile-shadow-');
+    storagePath = getStoragePaths(tmpRepo.dbPath).storagePath;
+    await fs.mkdir(storagePath, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await tmpRepo.cleanup();
+  });
+
+  const metaAt = (indexedAt: string, lastCommit: string): RepoMeta => ({
+    repoPath: '/some/repo',
+    lastCommit,
+    indexedAt,
+  });
+
+  it('a valid gitnexus.json wins over a newer legacy meta.json (both rewritten)', async () => {
+    await fs.writeFile(
+      path.join(storagePath, 'gitnexus.json'),
+      JSON.stringify(metaAt('2026-01-01T00:00:00.000Z', 'stale-commit')),
+    );
+    await fs.writeFile(
+      path.join(storagePath, 'meta.json'),
+      JSON.stringify(metaAt('2026-06-01T00:00:00.000Z', 'fresh-commit')),
+    );
+
+    await expect(reconcileMetadataFiles(tmpRepo.dbPath)).resolves.toBe(true);
+
+    const primary = JSON.parse(
+      await fs.readFile(path.join(storagePath, 'gitnexus.json'), 'utf-8'),
+    ) as RepoMeta;
+    const legacy = JSON.parse(
+      await fs.readFile(path.join(storagePath, 'meta.json'), 'utf-8'),
+    ) as RepoMeta;
+    expect(primary.lastCommit).toBe('stale-commit');
+    expect(legacy.lastCommit).toBe('stale-commit');
+  });
+
+  it('bootstraps gitnexus.json from a legacy-only directory (pre-rename repo)', async () => {
+    await fs.writeFile(
+      path.join(storagePath, 'meta.json'),
+      JSON.stringify(metaAt('2026-06-01T00:00:00.000Z', 'legacy-commit')),
+    );
+
+    await expect(reconcileMetadataFiles(tmpRepo.dbPath)).resolves.toBe(true);
+
+    const primary = JSON.parse(
+      await fs.readFile(path.join(storagePath, 'gitnexus.json'), 'utf-8'),
+    ) as RepoMeta;
+    expect(primary.lastCommit).toBe('legacy-commit');
+    // Legacy file is NOT deleted — it stays as the in-sync mirror.
+    await expect(fs.access(path.join(storagePath, 'meta.json'))).resolves.toBeUndefined();
+  });
+
+  it('is idempotent — a second run with no intervening writes is a no-op', async () => {
+    await fs.writeFile(
+      path.join(storagePath, 'meta.json'),
+      JSON.stringify(metaAt('2026-06-01T00:00:00.000Z', 'legacy-commit')),
+    );
+
+    await expect(reconcileMetadataFiles(tmpRepo.dbPath)).resolves.toBe(true);
+    await expect(reconcileMetadataFiles(tmpRepo.dbPath)).resolves.toBe(false);
+  });
+
+  it('one bad branch dir does not abort reconciliation for sibling branches (F9)', async () => {
+    const branchesDir = path.join(storagePath, 'branches');
+    const goodA = path.join(branchesDir, 'feat-a');
+    const goodB = path.join(branchesDir, 'feat-b');
+    await fs.mkdir(goodA, { recursive: true });
+    await fs.mkdir(goodB, { recursive: true });
+    await fs.writeFile(
+      path.join(goodA, 'meta.json'),
+      JSON.stringify(metaAt('2026-06-01T00:00:00.000Z', 'branch-a')),
+    );
+    await fs.writeFile(
+      path.join(goodB, 'meta.json'),
+      JSON.stringify(metaAt('2026-06-01T00:00:00.000Z', 'branch-b')),
+    );
+    // A dangling symlink sorts between the two healthy dirs ('feat-a' <
+    // 'feat-ax' < 'feat-b'), so pre-fix it would starve feat-b every run.
+    await fs.symlink(
+      path.join(tmpRepo.dbPath, 'does-not-exist'),
+      path.join(branchesDir, 'feat-ax'),
+    );
+
+    const cap = _captureLogger();
+    try {
+      await expect(reconcileMetadataFiles(tmpRepo.dbPath)).resolves.toBe(true);
+    } finally {
+      cap.restore();
+    }
+
+    // Both healthy branches were bootstrapped despite the bad sibling…
+    await expect(fs.access(path.join(goodA, 'gitnexus.json'))).resolves.toBeUndefined();
+    await expect(fs.access(path.join(goodB, 'gitnexus.json'))).resolves.toBeUndefined();
+    // …and the skip is observable, naming the offending branch dir.
+    expect(
+      cap
+        .records()
+        .some(
+          (r) =>
+            r.level === 40 &&
+            r.branchDir === 'feat-ax' &&
+            String(r.msg ?? '').includes('Skipping branch directory'),
+        ),
+    ).toBe(true);
+  });
+
+  it('stays silent when branches/ does not exist (not a multi-branch repo)', async () => {
+    await fs.writeFile(
+      path.join(storagePath, 'meta.json'),
+      JSON.stringify(metaAt('2026-06-01T00:00:00.000Z', 'flat-only')),
+    );
+
+    const cap = _captureLogger();
+    try {
+      await reconcileMetadataFiles(tmpRepo.dbPath);
+    } finally {
+      cap.restore();
+    }
+    expect(cap.records().filter((r) => r.level === 40)).toEqual([]);
   });
 });
 
@@ -84,6 +600,15 @@ describe('ensureGitNexusIgnored (#1233)', () => {
     await expect(
       fs.readFile(path.join(tmpRepo.dbPath, '.gitnexus', '.gitignore'), 'utf-8'),
     ).resolves.toBe('*\n');
+  });
+
+  it('writes the ignore file to an explicitly selected external storage slot', async () => {
+    const storagePath = path.join(tmpRepo.dbPath, 'central-indexes', 'repo-slot');
+
+    await ensureGitNexusIgnored(tmpRepo.dbPath, storagePath);
+
+    await expect(fs.readFile(path.join(storagePath, '.gitignore'), 'utf-8')).resolves.toBe('*\n');
+    await expect(fs.access(path.join(tmpRepo.dbPath, '.gitnexus', '.gitignore'))).rejects.toThrow();
   });
 
   it('does not create or modify the repository root .gitignore', async () => {
@@ -280,6 +805,48 @@ describe('case-insensitive path comparison', () => {
   });
 });
 
+// ─── Windows \\?\ extended-length prefix (#2667) ──────────────────────
+//
+// `canonicalizePath` is the single comparison key for the registry, MCP repo
+// resolution and the server repo routes, and `registryPathEquals` compares its
+// output as a plain string. A caller-supplied `\\?\` prefix therefore matched
+// nothing: `path.resolve` preserves the prefix, and the `catch` fallback returns
+// that resolved path untouched.
+//
+// These run only on windows-latest (the file is registered in
+// scripts/cross-platform-tests.ts): `\\?\` is a Win32 concept, and on POSIX the
+// same string is just an oddly-named relative file.
+describe('canonicalizePath vs the \\\\?\\ long-path prefix (#2667)', () => {
+  const isWindows = process.platform === 'win32';
+
+  // Realpath branch. libuv's fs__realpath_handle strips the prefix itself, so
+  // this documents the branch that was already safe.
+  it.skipIf(!isWindows)('drops the prefix for a path that exists on disk', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-longpath-'));
+    try {
+      const prefixed = canonicalizePath(`\\\\?\\${dir}`);
+
+      expect(prefixed.startsWith('\\\\?\\')).toBe(false);
+      expect(registryPathEquals(prefixed, canonicalizePath(dir))).toBe(true);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  // Catch fallback — the branch that actually leaked. `realpathSync.native`
+  // throws for a path that is not on disk (a registry entry rm'd externally, a
+  // `remove`/`clean` alias, an MCP `repo` argument for an unindexed path), so
+  // the resolved string is returned as-is and carried the prefix straight into
+  // the string compare.
+  it.skipIf(!isWindows)('drops the prefix for a path that does not exist', () => {
+    const missing = path.join(os.tmpdir(), 'gn-longpath-absent-2667', 'repo');
+    const prefixed = canonicalizePath(`\\\\?\\${missing}`);
+
+    expect(prefixed.startsWith('\\\\?\\')).toBe(false);
+    expect(registryPathEquals(prefixed, canonicalizePath(missing))).toBe(true);
+  });
+});
+
 // ─── API key file permissions (hardening #29) ────────────────────────
 
 describe('API key file permissions', () => {
@@ -341,6 +908,45 @@ describe('registerRepo name override + collision guard (#829)', () => {
     expect(entries[0].name).not.toBe(path.basename(tmpRepoA.dbPath));
   });
 
+  it('uses an explicitly selected storage slot only when metadata binds to it', async () => {
+    const storagePath = path.join(tmpHome.dbPath, 'central', 'repo-slot');
+    const boundMeta = { ...meta, repoPath: tmpRepoA.dbPath, storagePath };
+
+    await registerRepo(tmpRepoA.dbPath, boundMeta, { storagePath });
+    expect((await listRegisteredRepos())[0].storagePath).toBe(storagePath);
+
+    await expect(
+      registerRepo(
+        tmpRepoA.dbPath,
+        { ...boundMeta, storagePath: `${storagePath}-other` },
+        { storagePath },
+      ),
+    ).rejects.toThrow('metadata storagePath does not match');
+
+    await expect(
+      registerRepo(tmpRepoA.dbPath, { ...meta, repoPath: tmpRepoA.dbPath }, { storagePath }),
+    ).rejects.toThrow('external storage metadata must bind storagePath');
+  });
+
+  it('preserves every concurrent registration', async () => {
+    const repoPaths = Array.from({ length: 12 }, (_, index) =>
+      path.join(tmpRepoA.dbPath, `concurrent-${index}`),
+    );
+    await Promise.all(repoPaths.map((repoPath) => fs.mkdir(repoPath, { recursive: true })));
+
+    await Promise.all(
+      repoPaths.map((repoPath, index) =>
+        registerRepo(repoPath, meta, { name: `concurrent-${index}` }),
+      ),
+    );
+
+    const entries = await listRegisteredRepos();
+    expect(entries).toHaveLength(repoPaths.length);
+    expect(entries.map((entry) => entry.name).sort()).toEqual(
+      repoPaths.map((_, index) => `concurrent-${index}`).sort(),
+    );
+  });
+
   it('re-registerRepo on same path without name preserves an existing alias', async () => {
     await registerRepo(tmpRepoA.dbPath, meta, { name: 'custom-alias' });
     // Second call with no opts should keep the alias, not revert to basename.
@@ -358,6 +964,43 @@ describe('registerRepo name override + collision guard (#829)', () => {
     const entries = await listRegisteredRepos();
     expect(entries).toHaveLength(1);
     expect(entries[0].name).toBe('new-alias');
+  });
+
+  it('keeps an alias rename committed when an async observer rejects', async () => {
+    await registerRepo(tmpRepoA.dbPath, meta, { name: 'old-alias' });
+
+    const onRename = vi.fn(async () => {
+      throw new Error('observer failed');
+    });
+
+    await expect(
+      registerRepo(tmpRepoA.dbPath, meta, {
+        name: 'new-alias',
+        onRename,
+      }),
+    ).resolves.toBe('new-alias');
+
+    expect(onRename).toHaveBeenCalledTimes(1);
+    expect(onRename).toHaveBeenCalledWith('old-alias', 'new-alias');
+    expect(await listRegisteredRepos()).toMatchObject([{ name: 'new-alias' }]);
+  });
+
+  it('releases the registry lock before invoking onRename', async () => {
+    await registerRepo(tmpRepoA.dbPath, meta, { name: 'old-alias' });
+
+    await registerRepo(tmpRepoA.dbPath, meta, {
+      name: 'new-alias',
+      onRename: async () => {
+        await registerRepo(tmpRepoB.dbPath, meta, { name: 'observer-reentry' });
+      },
+    });
+
+    expect(await listRegisteredRepos()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'new-alias' }),
+        expect.objectContaining({ name: 'observer-reentry' }),
+      ]),
+    );
   });
 
   it('registerRepo throws RegistryNameCollisionError when another path uses the name', async () => {
@@ -427,6 +1070,778 @@ describe('registerRepo name override + collision guard (#829)', () => {
       await parentA.cleanup();
       await parentB.cleanup();
     }
+  });
+  it('preserves all entries when distinct registrations overlap', async () => {
+    const repos = await Promise.all(
+      Array.from({ length: 6 }, (_, index) => createTempDir(`gitnexus-concurrent-repo-${index}-`)),
+    );
+    try {
+      await Promise.all(
+        repos.map((repo, index) =>
+          registerRepo(repo.dbPath, meta, { name: `concurrent-${index}` }),
+        ),
+      );
+
+      const entries = await listRegisteredRepos();
+      expect(entries).toHaveLength(repos.length);
+      expect(new Set(entries.map((entry) => entry.name))).toEqual(
+        new Set(repos.map((_, index) => `concurrent-${index}`)),
+      );
+    } finally {
+      await Promise.all(repos.map((repo) => repo.cleanup()));
+    }
+  });
+
+  it('keeps an overlapping unregisterRepo and registerRepo from clobbering each other', async () => {
+    await registerRepo(tmpRepoA.dbPath, meta, { name: 'stays' });
+    await registerRepo(tmpRepoB.dbPath, meta, { name: 'goes' });
+    const added = await createTempDir('gitnexus-concurrent-added-');
+
+    try {
+      await Promise.all([
+        unregisterRepo(tmpRepoB.dbPath),
+        registerRepo(added.dbPath, meta, { name: 'added' }),
+      ]);
+
+      const entries = await listRegisteredRepos();
+      expect(new Set(entries.map((entry) => entry.name))).toEqual(new Set(['stays', 'added']));
+    } finally {
+      await added.cleanup();
+    }
+  });
+
+  it('registers while an index lock is held on the global directory (#2716)', async () => {
+    // A repo rooted at the user's home directory makes the per-repo analyze
+    // lock target `~/.gitnexus` — the very directory the registry lock would
+    // take if it shared that namespace. `runFullAnalysis` holds the per-repo
+    // lock across its call to `registerRepo` and `acquireIndexLock` is not
+    // reentrant, so a shared namespace self-deadlocks until the wait ceiling
+    // and then degrades. The registry lock lives in its own sub-directory, so
+    // the registration must contend with nothing: no wait announcement, no
+    // degraded-write warning. Asserted on the log rather than elapsed time —
+    // the outcome is what matters, and it stays deterministic on a slow runner.
+    const capture = _captureLogger();
+    const held = await acquireIndexLock(tmpHome.dbPath);
+    try {
+      await registerRepo(tmpRepoA.dbPath, meta, { name: 'home-rooted' });
+    } finally {
+      held.release();
+      capture.restore();
+    }
+
+    const logged = capture.records().map((record) => record.msg);
+    expect(logged).not.toContain(
+      'Waiting for another GitNexus process to finish a registry update…',
+    );
+    expect(logged).not.toContain(
+      'Timed out waiting for the global registry lock; proceeding without it. A concurrent registry write may be lost.',
+    );
+    const entries = await listRegisteredRepos();
+    expect(entries.map((entry) => entry.name)).toEqual(['home-rooted']);
+  });
+});
+
+// ─── a blank registry name ───────────────────────────────────────────
+//
+// The strict reader refuses a row whose name is blank, and the whole file with
+// it. A row like that used to be written by `analyze --name ""`: from then on
+// every analyze, remove and query on the machine failed with "registry is
+// corrupt" until registry.json was edited by hand. The writer applies the
+// reader's rule, so no caller can produce such a row.
+describe('registerRepo refuses a registry name the strict reader would refuse', () => {
+  let tmpHome: Awaited<ReturnType<typeof createTempDir>>;
+  let tmpRepoA: Awaited<ReturnType<typeof createTempDir>>;
+  let tmpRepoB: Awaited<ReturnType<typeof createTempDir>>;
+  let savedGitnexusHome: string | undefined;
+
+  const meta: RepoMeta = {
+    repoPath: '',
+    lastCommit: 'abc1234',
+    indexedAt: '2026-12-06T00:00:00.000Z',
+    stats: { files: 1, nodes: 1 },
+  };
+
+  // Empty, ASCII whitespace, and the Unicode spaces `String.prototype.trim`
+  // removes (no-break space, ideographic space, byte order mark).
+  const BLANK = ['', ' ', '\t', '\n', ' \t\r\n ', '\u00a0', '\u3000', '\ufeff'];
+
+  beforeEach(async () => {
+    tmpHome = await createTempDir('gitnexus-registry-home-');
+    tmpRepoA = await createTempDir('gitnexus-repo-a-');
+    tmpRepoB = await createTempDir('gitnexus-repo-b-');
+    savedGitnexusHome = process.env.GITNEXUS_HOME;
+    process.env.GITNEXUS_HOME = tmpHome.dbPath;
+  });
+
+  afterEach(async () => {
+    if (savedGitnexusHome === undefined) delete process.env.GITNEXUS_HOME;
+    else process.env.GITNEXUS_HOME = savedGitnexusHome;
+    await tmpHome.cleanup();
+    await tmpRepoA.cleanup();
+    await tmpRepoB.cleanup();
+  });
+
+  it.each(BLANK)('refuses the name %j and leaves the registry as it was', async (name) => {
+    await registerRepo(tmpRepoA.dbPath, meta, { name: 'kept' });
+    const registryPath = getGlobalRegistryPath();
+    const before = await fs.readFile(registryPath, 'utf-8');
+
+    // A new repo under a blank name, and the rename of a registered one to it.
+    const refused = (repoPath: string) =>
+      expect(registerRepo(repoPath, meta, { name })).rejects.toThrow(
+        `Refusing to register ${path.resolve(repoPath)}: the registry name must not be empty.`,
+      );
+    await refused(tmpRepoB.dbPath);
+    await refused(tmpRepoA.dbPath);
+    // The duplicate-name bypass is about a name another repo holds, not a missing one.
+    await expect(
+      registerRepo(tmpRepoB.dbPath, meta, { name, allowDuplicateName: true }),
+    ).rejects.toThrow('the registry name must not be empty');
+
+    expect(await fs.readFile(registryPath, 'utf-8')).toBe(before);
+    // What the defect broke: the next registration on this machine still goes through.
+    await registerRepo(tmpRepoB.dbPath, meta, { name: 'next' });
+    expect((await readRegistryStrict()).map((entry) => entry.name).sort()).toEqual([
+      'kept',
+      'next',
+    ]);
+  });
+
+  it('creates no registry when the first registration has a blank name', async () => {
+    await expect(registerRepo(tmpRepoA.dbPath, meta, { name: '' })).rejects.toThrow(
+      'the registry name must not be empty',
+    );
+
+    await expect(fs.access(getGlobalRegistryPath())).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readRegistryStrict()).toEqual([]);
+  });
+
+  it('refuses a path with no last segment to name the repo by', async () => {
+    // A filesystem root has an empty basename, and nothing else names it here:
+    // no `--name`, no registered alias, no git remote.
+    const root = path.parse(tmpRepoA.dbPath).root;
+    expect(path.basename(root)).toBe('');
+
+    await expect(registerRepo(root, meta)).rejects.toThrow(
+      `Refusing to register ${root}: neither its git remote nor its path gives it a registry name. Pass one with --name <alias>.`,
+    );
+    await expect(fs.access(getGlobalRegistryPath())).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // With a name, the same path registers.
+    await registerRepo(root, meta, { name: 'root-repo' });
+    expect((await readRegistryStrict()).map((entry) => entry.name)).toEqual(['root-repo']);
+  });
+
+  // One rule on both sides of the file. Each candidate is tried twice on an
+  // empty registry: written by hand and read strictly, then registered.
+  it.each([
+    ...BLANK.map((name) => [name, false] as const),
+    ...['a', '0', '.', ' padded ', 'two words', 'é', '名前'].map((name) => [name, true] as const),
+  ])('accepts the name %j exactly when the strict reader does (%s)', async (name, usable) => {
+    const registryPath = getGlobalRegistryPath();
+    const row = { ...meta, name, path: tmpRepoA.dbPath, storagePath: tmpRepoA.dbPath };
+    await fs.mkdir(path.dirname(registryPath), { recursive: true });
+    await fs.writeFile(registryPath, JSON.stringify([row]));
+    const reader = await readRegistryStrict().then(
+      () => true,
+      () => false,
+    );
+    await fs.rm(registryPath, { force: true });
+
+    const writer = await registerRepo(tmpRepoA.dbPath, meta, { name }).then(
+      () => true,
+      () => false,
+    );
+
+    expect({ reader, writer }).toEqual({ reader: usable, writer: usable });
+  });
+});
+
+// ─── registerRepo branch nesting (#2106) ─────────────────────────────
+
+// ─── remoteUrl credentials (#2914) ───────────────────────────────────
+//
+// The registry is the surface `list_repos` (MCP), `gitnexus list` and group
+// sync read from, so a `remoteUrl` carrying `https://user:token@` turns repo
+// discovery into credential disclosure. Capture-time stripping in
+// `getRemoteUrl` only covers what THIS version writes — a registry.json (or a
+// per-repo meta a re-register copies forward) written by an older version
+// still holds one, so both registry edges sanitize. Fake credential only.
+
+describe('registry never emits or persists remoteUrl credentials (#2914)', () => {
+  const FAKE_TOKEN = 'ExAmPle-FAKE-SECRET';
+  const CREDENTIALED = `https://x-access-token:${FAKE_TOKEN}@github.com/example/project`;
+  const CLEAN = 'https://github.com/example/project';
+
+  let tmpHome: Awaited<ReturnType<typeof createTempDir>>;
+  let tmpRepo: Awaited<ReturnType<typeof createTempDir>>;
+  let savedGitnexusHome: string | undefined;
+  let registryPath: string;
+
+  const meta: RepoMeta = {
+    repoPath: '',
+    lastCommit: 'abc1234',
+    indexedAt: '2026-08-11T12:00:00.000Z',
+    stats: { files: 1, nodes: 1 },
+  };
+
+  beforeEach(async () => {
+    tmpHome = await createTempDir('gitnexus-2914-home-');
+    tmpRepo = await createTempDir('gitnexus-2914-repo-');
+    savedGitnexusHome = process.env.GITNEXUS_HOME;
+    process.env.GITNEXUS_HOME = tmpHome.dbPath;
+    registryPath = path.join(tmpHome.dbPath, 'registry.json');
+  });
+
+  afterEach(async () => {
+    if (savedGitnexusHome === undefined) delete process.env.GITNEXUS_HOME;
+    else process.env.GITNEXUS_HOME = savedGitnexusHome;
+    await tmpHome.cleanup();
+    await tmpRepo.cleanup();
+  });
+
+  /** A registry.json as an older version would have left it. */
+  const seedLegacyRegistry = async (entryPath: string): Promise<void> => {
+    const legacy: RegistryEntry[] = [
+      {
+        name: 'legacy',
+        path: entryPath,
+        storagePath: path.join(entryPath, '.gitnexus'),
+        indexedAt: meta.indexedAt,
+        lastCommit: meta.lastCommit,
+        remoteUrl: CREDENTIALED,
+      },
+    ];
+    await fs.writeFile(registryPath, JSON.stringify(legacy, null, 2), 'utf-8');
+  };
+
+  it('sanitizes a legacy on-disk entry before listRegisteredRepos returns it', async () => {
+    await seedLegacyRegistry(tmpRepo.dbPath);
+
+    const entries = await listRegisteredRepos();
+
+    expect(entries).toHaveLength(1);
+    expect(entries[0].remoteUrl).toBe(CLEAN);
+    expect(JSON.stringify(entries)).not.toContain(FAKE_TOKEN);
+  });
+
+  it('never writes a credentialed remoteUrl to registry.json', async () => {
+    // meta.remoteUrl bypasses getRemoteUrl entirely — this is the legacy
+    // per-repo gitnexus.json being copied forward into a fresh registry.
+    await registerRepo(tmpRepo.dbPath, { ...meta, remoteUrl: CREDENTIALED }, { name: 'repro' });
+
+    const raw = await fs.readFile(registryPath, 'utf-8');
+    expect(raw).not.toContain(FAKE_TOKEN);
+    expect((JSON.parse(raw) as RegistryEntry[])[0].remoteUrl).toBe(CLEAN);
+  });
+
+  it('scrubs an untouched legacy entry when some other repo is registered', async () => {
+    const other = await createTempDir('gitnexus-2914-other-');
+    try {
+      await seedLegacyRegistry(other.dbPath);
+      await registerRepo(tmpRepo.dbPath, meta, { name: 'fresh' });
+
+      const raw = await fs.readFile(registryPath, 'utf-8');
+      expect(raw).not.toContain(FAKE_TOKEN);
+      // The legacy entry survives — it is scrubbed, not dropped.
+      expect(JSON.parse(raw)).toHaveLength(2);
+    } finally {
+      await other.cleanup();
+    }
+  });
+
+  it('still matches sibling clones after sanitization (#2054 fingerprint)', async () => {
+    await registerRepo(tmpRepo.dbPath, { ...meta, remoteUrl: CREDENTIALED }, { name: 'with-cred' });
+    const other = await createTempDir('gitnexus-2914-sibling-');
+    try {
+      await registerRepo(other.dbPath, { ...meta, remoteUrl: CLEAN }, { name: 'clean' });
+
+      const entries = await listRegisteredRepos();
+      const remotes = entries.map((e) => e.remoteUrl);
+      expect(remotes).toEqual([CLEAN, CLEAN]);
+    } finally {
+      await other.cleanup();
+    }
+  });
+});
+
+describe('registerRepo branch nesting (#2106)', () => {
+  let tmpHome: Awaited<ReturnType<typeof createTempDir>>;
+  let tmpRepo: Awaited<ReturnType<typeof createTempDir>>;
+  let savedGitnexusHome: string | undefined;
+
+  const metaFor = (branch: string, lastCommit: string): RepoMeta => ({
+    repoPath: '',
+    lastCommit,
+    indexedAt: '2026-06-10T12:00:00.000Z',
+    branch,
+    stats: { files: 1, nodes: 1 },
+  });
+
+  beforeEach(async () => {
+    tmpHome = await createTempDir('gitnexus-registry-branch-home-');
+    tmpRepo = await createTempDir('gitnexus-registry-branch-repo-');
+    savedGitnexusHome = process.env.GITNEXUS_HOME;
+    process.env.GITNEXUS_HOME = tmpHome.dbPath;
+  });
+
+  afterEach(async () => {
+    if (savedGitnexusHome === undefined) delete process.env.GITNEXUS_HOME;
+    else process.env.GITNEXUS_HOME = savedGitnexusHome;
+    await tmpHome.cleanup();
+    await tmpRepo.cleanup();
+  });
+
+  async function writePin(storagePath: string, branch: string, bound = true) {
+    const dir = path.join(storagePath, 'branches', branchSlug(branch));
+    await saveMeta(dir, {
+      ...metaFor(branch, 'bbb2222'),
+      repoPath: tmpRepo.dbPath,
+      ...(bound ? { storagePath } : {}),
+    });
+    await fs.writeFile(path.join(dir, 'lbug'), 'graph');
+    return dir;
+  }
+
+  async function recover(storagePath: string) {
+    const flat = { ...metaFor('main', 'aaa1111'), repoPath: tmpRepo.dbPath, storagePath };
+    await registerRepo(tmpRepo.dbPath, flat, { storagePath, recoverBranches: true });
+    const [entry] = await listRegisteredRepos();
+    expect(entry).toMatchObject({ branch: 'main', lastCommit: 'aaa1111' });
+    return entry.branches?.map((b) => b.branch).sort(compareCodeUnits) ?? [];
+  }
+
+  it.each([true, false])(
+    'recovers unbound legacy pins only in local storage (local=%s)',
+    async (local) => {
+      const storage = path.join(tmpRepo.dbPath, local ? '.gitnexus' : 'external');
+      await writePin(storage, 'legacy', false);
+      await writePin(storage, 'bound');
+      expect(await recover(storage)).toEqual(local ? ['bound', 'legacy'] : ['bound']);
+    },
+  );
+
+  it('recovers a pinned branch stored in an owned graph generation', async () => {
+    const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+    const branch = 'feature/generation';
+    const slot = path.join(storage, 'branches', branchSlug(branch));
+    const graphPath = `lbug.generation.${'a'.repeat(32)}`;
+    await saveMeta(slot, {
+      ...metaFor(branch, 'bbb2222'),
+      repoPath: tmpRepo.dbPath,
+      storagePath: storage,
+      graphPath,
+    });
+    await fs.writeFile(path.join(slot, graphPath), 'graph');
+
+    expect(await recover(storage)).toEqual([branch]);
+  });
+
+  it('skips an incomplete pin with a directory in place of its database', async () => {
+    const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+    const slot = await writePin(storage, 'incomplete');
+    const graph = path.join(slot, 'lbug');
+    await fs.unlink(graph);
+    await fs.mkdir(graph);
+    await writePin(storage, 'ready');
+
+    expect(await recover(storage)).toEqual(['ready']);
+  });
+
+  it('recovers pins in slot-name order', async () => {
+    const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+    const branches = ['zeta', 'alpha', 'mid'];
+    for (const branch of branches) await writePin(storage, branch);
+    const flat = { ...metaFor('main', 'aaa1111'), repoPath: tmpRepo.dbPath, storagePath: storage };
+    await registerRepo(tmpRepo.dbPath, flat, { storagePath: storage, recoverBranches: true });
+    const [entry] = await listRegisteredRepos();
+
+    expect(entry.branches?.map((b) => b.branch)).toEqual(
+      [...branches].sort((a, b) => (branchSlug(a) < branchSlug(b) ? -1 : 1)),
+    );
+  });
+
+  describe.skipIf(process.platform === 'win32')('hostile pinned-branch layouts', () => {
+    let outside: string;
+
+    beforeEach(async () => {
+      outside = path.join(tmpRepo.dbPath, 'outside');
+      await fs.mkdir(outside, { recursive: true });
+      await fs.writeFile(path.join(outside, 'lbug'), 'foreign graph');
+    });
+
+    it.each(['slot', 'database', 'generation pointer', 'foreign branch name'] as const)(
+      'never registers a pin whose %s escapes its slot',
+      async (escape) => {
+        const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+        const slot = await writePin(storage, 'victim');
+        await writePin(storage, 'ready');
+        if (escape === 'slot') {
+          await fs.cp(slot, path.join(outside, 'slot'), { recursive: true });
+          await fs.rm(slot, { recursive: true });
+          await fs.symlink(path.join(outside, 'slot'), slot);
+        } else if (escape === 'database') {
+          await fs.unlink(path.join(slot, 'lbug'));
+          await fs.symlink(path.join(outside, 'lbug'), path.join(slot, 'lbug'));
+        } else if (escape === 'generation pointer') {
+          await fs.unlink(path.join(slot, 'lbug'));
+          const graphPath = '../../../outside/lbug';
+          await saveMeta(slot, {
+            ...metaFor('victim', 'bbb2222'),
+            repoPath: tmpRepo.dbPath,
+            storagePath: storage,
+            graphPath,
+          });
+        } else {
+          await saveMeta(slot, {
+            ...metaFor('../../outside', 'bbb2222'),
+            repoPath: tmpRepo.dbPath,
+            storagePath: storage,
+          });
+        }
+
+        expect(await recover(storage)).toEqual(['ready']);
+        expect((await fs.readdir(outside)).sort(compareCodeUnits)).toEqual(
+          escape === 'slot' ? ['lbug', 'slot'] : ['lbug'],
+        );
+      },
+    );
+
+    it.each(['gitnexus.json', 'meta.json'] as const)(
+      'never registers a pin whose %s is a link to metadata elsewhere',
+      async (file) => {
+        const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+        const slot = await writePin(storage, 'victim');
+        await writePin(storage, 'ready');
+        // The target is valid metadata naming this repository and this store.
+        const target = path.join(outside, 'meta-target.json');
+        await fs.copyFile(path.join(slot, file), target);
+        // The legacy mirror is only consulted when the primary file is absent.
+        if (file === 'meta.json') await fs.unlink(path.join(slot, 'gitnexus.json'));
+        await fs.unlink(path.join(slot, file));
+        await fs.symlink(target, path.join(slot, file));
+
+        expect(await recover(storage)).toEqual(['ready']);
+        expect((await fs.readdir(outside)).sort(compareCodeUnits)).toEqual([
+          'lbug',
+          'meta-target.json',
+        ]);
+      },
+    );
+
+    it('rejects metadata swapped for a link after its checks', async () => {
+      const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+      const slot = await writePin(storage, 'swapped-meta');
+      await writePin(storage, 'ready');
+      const metaFile = path.join(slot, 'gitnexus.json');
+      const target = path.join(outside, 'meta-target.json');
+      await fs.copyFile(metaFile, target);
+      const open = fs.open.bind(fs);
+      vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
+        if (file === metaFile) {
+          await fs.unlink(metaFile);
+          await fs.symlink(target, metaFile);
+        }
+        return open(file, flags, mode);
+      });
+      try {
+        expect(await recover(storage)).toEqual(['ready']);
+      } finally {
+        vi.restoreAllMocks();
+      }
+    });
+
+    it('skips a named pipe in place of the metadata without blocking', async () => {
+      const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+      const slot = await writePin(storage, 'pipe-meta');
+      await writePin(storage, 'ready');
+      await fs.unlink(path.join(slot, 'gitnexus.json'));
+      execFileSync('mkfifo', [path.join(slot, 'gitnexus.json')]);
+
+      expect(await recover(storage)).toEqual(['ready']);
+    });
+
+    it('rejects a database swapped for a link or a pipe after its checks', async () => {
+      const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+      const slot = await writePin(storage, 'swapped');
+      await writePin(storage, 'ready');
+      const graph = path.join(slot, 'lbug');
+      const open = fs.open.bind(fs);
+      vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
+        if (file === graph) {
+          await fs.unlink(graph);
+          await fs.symlink(path.join(outside, 'lbug'), graph);
+        }
+        return open(file, flags, mode);
+      });
+      try {
+        expect(await recover(storage)).toEqual(['ready']);
+      } finally {
+        vi.restoreAllMocks();
+      }
+    });
+
+    it('skips a named pipe in place of the database without blocking', async () => {
+      const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+      const slot = await writePin(storage, 'pipe');
+      await writePin(storage, 'ready');
+      await fs.unlink(path.join(slot, 'lbug'));
+      execFileSync('mkfifo', [path.join(slot, 'lbug')]);
+
+      expect(await recover(storage)).toEqual(['ready']);
+    });
+  });
+
+  it('reads the recorded generation of a pin recovered from its legacy metadata mirror', async () => {
+    const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+    const branch = 'feature/mirror';
+    const slot = await writePin(storage, branch);
+    const graphPath = `lbug.generation.${'b'.repeat(32)}`;
+    const meta = { ...metaFor(branch, 'bbb2222'), repoPath: tmpRepo.dbPath, storagePath: storage };
+    await saveMeta(slot, { ...meta, graphPath });
+    await fs.writeFile(path.join(slot, graphPath), 'current generation');
+    const primary = path.join(slot, INDEX_METADATA_FILE);
+    await fs.writeFile(primary, JSON.stringify(meta));
+    const graph = () => getStoragePaths(tmpRepo.dbPath, branch, storage).lbugPath;
+    expect(await fs.readFile(graph(), 'utf-8')).toBe('graph');
+
+    await fs.unlink(primary);
+    expect(await recover(storage)).toEqual([branch]);
+    expect(await fs.readFile(graph(), 'utf-8')).toBe('current generation');
+
+    await fs.writeFile(primary, '{invalid');
+    expect(await fs.readFile(graph(), 'utf-8')).toBe('graph');
+  });
+
+  it('keeps the flat database when only its metadata mirror names a generation', async () => {
+    const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+    const graphPath = `lbug.generation.${'c'.repeat(32)}`;
+    await saveMeta(storage, { ...metaFor('main', 'aaa1111'), graphPath });
+    await fs.writeFile(path.join(storage, graphPath), 'mirror generation');
+    await fs.unlink(path.join(storage, INDEX_METADATA_FILE));
+
+    expect(getStoragePaths(tmpRepo.dbPath, undefined, storage).lbugPath).toBe(
+      path.join(storage, 'lbug'),
+    );
+  });
+
+  it.each(['directory', 'metadata', 'database'] as const)(
+    'registers the flat index and warns when branch %s is unreadable',
+    async (failure) => {
+      const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+      const dir = await writePin(storage, 'unreadable');
+      await writePin(storage, 'readable');
+      const denied = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      const capture = _captureLogger();
+      try {
+        if (failure === 'directory') {
+          vi.spyOn(fs, 'readdir').mockRejectedValueOnce(denied);
+        } else {
+          // Pinned metadata and the pinned database are both opened, never followed.
+          const unreadable = path.join(dir, failure === 'metadata' ? INDEX_METADATA_FILE : 'lbug');
+          const open = fs.open.bind(fs);
+          vi.spyOn(fs, 'open').mockImplementation((file, flags, mode) => {
+            if (file === unreadable) return Promise.reject(denied);
+            return open(file, flags, mode);
+          });
+        }
+        expect(await recover(storage)).toEqual(failure === 'directory' ? [] : ['readable']);
+        expect(capture.text()).toContain('permission denied');
+        expect(capture.text()).toContain(failure === 'directory' ? path.dirname(dir) : dir);
+      } finally {
+        vi.restoreAllMocks();
+        capture.restore();
+      }
+    },
+  );
+
+  it('primary run records branch at top level and no branches[]', async () => {
+    await registerRepo(tmpRepo.dbPath, metaFor('main', 'aaa1111'));
+    const [entry] = await listRegisteredRepos();
+    expect(entry.branch).toBe('main');
+    expect(entry.lastCommit).toBe('aaa1111');
+    expect(entry.branches).toBeUndefined();
+  });
+
+  it('branch run nests under branches[] without clobbering the primary', async () => {
+    await registerRepo(tmpRepo.dbPath, metaFor('main', 'aaa1111'));
+    await registerRepo(tmpRepo.dbPath, metaFor('feature/x', 'bbb2222'), { branch: 'feature/x' });
+
+    const entries = await listRegisteredRepos();
+    expect(entries).toHaveLength(1); // one entry per path preserved
+    const [entry] = entries;
+    // Primary top-level fields untouched.
+    expect(entry.branch).toBe('main');
+    expect(entry.lastCommit).toBe('aaa1111');
+    // Branch summary nested.
+    expect(entry.branches).toHaveLength(1);
+    expect(entry.branches?.[0]).toMatchObject({ branch: 'feature/x', lastCommit: 'bbb2222' });
+  });
+
+  it('re-registering the same branch updates in place (no duplicate)', async () => {
+    await registerRepo(tmpRepo.dbPath, metaFor('main', 'aaa1111'));
+    await registerRepo(tmpRepo.dbPath, metaFor('feature/x', 'bbb2222'), { branch: 'feature/x' });
+    await registerRepo(tmpRepo.dbPath, metaFor('feature/x', 'ccc3333'), { branch: 'feature/x' });
+
+    const [entry] = await listRegisteredRepos();
+    expect(entry.branches).toHaveLength(1);
+    expect(entry.branches?.[0].lastCommit).toBe('ccc3333');
+  });
+
+  it('primary re-analyze preserves existing branch summaries', async () => {
+    await registerRepo(tmpRepo.dbPath, metaFor('main', 'aaa1111'));
+    await registerRepo(tmpRepo.dbPath, metaFor('feature/x', 'bbb2222'), { branch: 'feature/x' });
+    // Re-analyze the primary at a newer commit.
+    await registerRepo(tmpRepo.dbPath, metaFor('main', 'aaa9999'));
+
+    const [entry] = await listRegisteredRepos();
+    expect(entry.lastCommit).toBe('aaa9999');
+    expect(entry.branches).toHaveLength(1);
+    expect(entry.branches?.[0].branch).toBe('feature/x');
+  });
+
+  // ─── removeBranchIndex (#2106 R7) ──────────────────────────────────
+
+  it('removeBranchIndex drops a recorded branch summary, leaves the primary', async () => {
+    await registerRepo(tmpRepo.dbPath, metaFor('main', 'aaa1111'));
+    await registerRepo(tmpRepo.dbPath, metaFor('feature/x', 'bbb2222'), { branch: 'feature/x' });
+
+    const removed = await removeBranchIndex(tmpRepo.dbPath, 'feature/x');
+    expect(removed).toBe(true);
+    const [entry] = await listRegisteredRepos();
+    expect(entry.branch).toBe('main'); // primary intact
+    expect(entry.lastCommit).toBe('aaa1111');
+    expect(entry.branches).toBeUndefined(); // empty branches[] dropped
+  });
+
+  it('removeBranchIndex returns false for an unknown branch (no crash)', async () => {
+    await registerRepo(tmpRepo.dbPath, metaFor('main', 'aaa1111'));
+    await registerRepo(tmpRepo.dbPath, metaFor('feature/x', 'bbb2222'), { branch: 'feature/x' });
+
+    expect(await removeBranchIndex(tmpRepo.dbPath, 'nope')).toBe(false);
+    const [entry] = await listRegisteredRepos();
+    expect(entry.branches).toHaveLength(1); // unchanged
+  });
+
+  it('removeBranchIndex returns false when the repo has no branch indexes', async () => {
+    await registerRepo(tmpRepo.dbPath, metaFor('main', 'aaa1111'));
+    expect(await removeBranchIndex(tmpRepo.dbPath, 'feature/x')).toBe(false);
+  });
+
+  it('removeBranchIndex keeps other branch summaries when removing one', async () => {
+    await registerRepo(tmpRepo.dbPath, metaFor('main', 'aaa1111'));
+    await registerRepo(tmpRepo.dbPath, metaFor('feature/x', 'bbb2222'), { branch: 'feature/x' });
+    await registerRepo(tmpRepo.dbPath, metaFor('feature/y', 'ccc3333'), { branch: 'feature/y' });
+
+    await removeBranchIndex(tmpRepo.dbPath, 'feature/x');
+    const [entry] = await listRegisteredRepos();
+    expect(entry.branches?.map((b) => b.branch)).toEqual(['feature/y']);
+  });
+
+  it('overlapping removeBranchIndex calls drop both summaries (#2716)', async () => {
+    await registerRepo(tmpRepo.dbPath, metaFor('main', 'aaa1111'));
+    await registerRepo(tmpRepo.dbPath, metaFor('feature/x', 'bbb2222'), { branch: 'feature/x' });
+    await registerRepo(tmpRepo.dbPath, metaFor('feature/y', 'ccc3333'), { branch: 'feature/y' });
+
+    // Unserialized, both writers read the same two-branch snapshot and the
+    // last rename wins — one summary survives as a lost update.
+    const removed = await Promise.all([
+      removeBranchIndex(tmpRepo.dbPath, 'feature/x'),
+      removeBranchIndex(tmpRepo.dbPath, 'feature/y'),
+    ]);
+
+    expect(removed).toEqual([true, true]);
+    const [entry] = await listRegisteredRepos();
+    expect(entry.branch).toBe('main'); // primary intact
+    expect(entry.branches).toBeUndefined();
+  });
+
+  // ─── adoptFlatBranchLabel (#2354) ───────────────────────────────────
+
+  it('adoptFlatBranchLabel relabels the entry and removes a shadowed sub-index', async () => {
+    await registerRepo(tmpRepo.dbPath, metaFor('main', 'aaa1111'));
+    await registerRepo(tmpRepo.dbPath, metaFor('feature/x', 'bbb2222'), { branch: 'feature/x' });
+    // Materialize the pinned sub-index on disk so the shadow cleanup has a
+    // real directory to remove.
+    const { metaPath } = getStoragePaths(tmpRepo.dbPath, 'feature/x');
+    await saveMeta(path.dirname(metaPath), metaFor('feature/x', 'bbb2222'));
+    await saveMeta(getStoragePaths(tmpRepo.dbPath).storagePath, {
+      ...metaFor('main', 'aaa1111'),
+      repoPath: tmpRepo.dbPath,
+    });
+
+    await adoptFlatBranchLabel(tmpRepo.dbPath, 'feature/x');
+
+    const [entry] = await listRegisteredRepos();
+    expect(entry.branch).toBe('feature/x');
+    expect(entry.branches).toBeUndefined(); // shadowed summary dropped
+    await expect(fs.access(path.dirname(metaPath))).rejects.toThrow(); // dir deleted
+  });
+
+  it('adoptFlatBranchLabel keeps other pinned branch summaries', async () => {
+    await registerRepo(tmpRepo.dbPath, metaFor('main', 'aaa1111'));
+    await registerRepo(tmpRepo.dbPath, metaFor('feature/x', 'bbb2222'), { branch: 'feature/x' });
+    await registerRepo(tmpRepo.dbPath, metaFor('feature/y', 'ccc3333'), { branch: 'feature/y' });
+    await saveMeta(getStoragePaths(tmpRepo.dbPath).storagePath, {
+      ...metaFor('main', 'aaa1111'),
+      repoPath: tmpRepo.dbPath,
+    });
+
+    await adoptFlatBranchLabel(tmpRepo.dbPath, 'feature/x');
+
+    const [entry] = await listRegisteredRepos();
+    expect(entry.branch).toBe('feature/x');
+    expect(entry.branches?.map((b) => b.branch)).toEqual(['feature/y']);
+  });
+
+  it('adoptFlatBranchLabel never self-heals an unregistered repo', async () => {
+    // No registerRepo call — the registry has no entry for this path (#2264/#1169).
+    // The no-op must cover the disk too: a materialized pinned sub-index
+    // survives, because the shadow rm only runs for registered repos
+    // (#2364 review F2 — the rm used to fire before the registry check).
+    const { metaPath } = getStoragePaths(tmpRepo.dbPath, 'feature/x');
+    await saveMeta(path.dirname(metaPath), metaFor('feature/x', 'bbb2222'));
+
+    await adoptFlatBranchLabel(tmpRepo.dbPath, 'feature/x');
+
+    expect(await listRegisteredRepos()).toHaveLength(0);
+    await expect(fs.access(path.dirname(metaPath))).resolves.toBeUndefined(); // dir survives
+  });
+
+  it('does not delete an explicitly selected external branch slot after ownership changes', async () => {
+    const storagePath = path.join(tmpHome.dbPath, 'central-indexes', 'repo-slot');
+    const ownedMeta = {
+      ...metaFor('main', 'aaa1111'),
+      repoPath: tmpRepo.dbPath,
+      storagePath,
+    };
+    await saveMeta(storagePath, ownedMeta);
+    await registerRepo(tmpRepo.dbPath, ownedMeta, { storagePath });
+    const shadowDir = path.dirname(
+      getStoragePaths(tmpRepo.dbPath, 'feature/x', storagePath).metaPath,
+    );
+    await fs.mkdir(shadowDir, { recursive: true });
+
+    await saveMeta(storagePath, { ...ownedMeta, repoPath: tmpHome.dbPath });
+
+    await expect(adoptFlatBranchLabel(tmpRepo.dbPath, 'feature/x', storagePath)).rejects.toThrow(
+      'storage is not owned',
+    );
+    await expect(fs.access(shadowDir)).resolves.toBeUndefined();
+  });
+
+  // ─── re-read-before-write merge (#2106 R9) ──────────────────────────
+
+  it('a branch run preserves the freshest top-level fields (alias survives)', async () => {
+    // A primary run set an alias; a later branch run must keep it (re-derives
+    // against the fresh snapshot, not a stale entry-time view).
+    await registerRepo(tmpRepo.dbPath, metaFor('main', 'aaa1111'), { name: 'my-alias' });
+    await registerRepo(tmpRepo.dbPath, metaFor('feature/x', 'bbb2222'), { branch: 'feature/x' });
+
+    const [entry] = await listRegisteredRepos();
+    expect(entry.name).toBe('my-alias'); // top-level alias survived the branch run
+    expect(entry.branch).toBe('main');
+    expect(entry.branches?.map((b) => b.branch)).toEqual(['feature/x']);
   });
 });
 
@@ -673,6 +2088,13 @@ describe('resolveRegistryEntry (#664)', () => {
     expect(resolveRegistryEntry(entries, 'Website')).toBe(entries[2]);
   });
 
+  it('findRegistryEntryByName is name-only: a filesystem path is a miss, not a path-tier hit', () => {
+    expect(findRegistryEntryByName(entries, pathA)).toBeUndefined();
+    expect(findRegistryEntryByName(entries, 'website')).toBe(entries[2]);
+    expect(findRegistryEntryByName(entries, 'WEBSITE')).toBe(entries[2]);
+    expect(() => findRegistryEntryByName(entries, 'app')).toThrow(RegistryAmbiguousTargetError);
+  });
+
   it('path match is case-insensitive on Windows only', () => {
     if (process.platform !== 'win32') {
       // On POSIX, a differently-cased path must NOT match. Verify by
@@ -756,6 +2178,63 @@ describe('resolveRegistryEntry (#664)', () => {
     expect(hit.path).toBe(pathW);
     expect(hit.name).toBe('website');
   });
+
+  it('an empty target is a miss, even from inside a registered repository', () => {
+    // `path.resolve('')` is the working directory, so the path tier used to
+    // answer `gitnexus remove ""` with the repository the caller stood in.
+    const here: RegistryEntry = {
+      name: 'here',
+      path: process.cwd(),
+      storagePath: path.join(process.cwd(), '.gitnexus'),
+      indexedAt: '2026-04-18T00:00:00.000Z',
+      lastCommit: 'eeeeeee',
+    };
+    // The working directory still resolves when it is named.
+    expect(resolveRegistryEntry([here], '.')).toBe(here);
+    expect(resolveRegistryEntry([here], process.cwd())).toBe(here);
+
+    expect(() => resolveRegistryEntry([here], '')).toThrow(RegistryNotFoundError);
+    try {
+      resolveRegistryEntry([here], '');
+    } catch (e) {
+      const err = e as RegistryNotFoundError;
+      expect(err.target).toBe('');
+      expect(err.availableNames).toEqual(['here']);
+    }
+  });
+
+  it('an empty target does not match an entry whose name is empty', () => {
+    // `analyze --name ""` wrote such an entry before that name was refused,
+    // and a registry from then can still hold one. The name tier compared the
+    // two empty strings, so `gitnexus remove ""` resolved to it.
+    const unnamed: RegistryEntry = { ...entries[2], name: '' };
+    expect(() => resolveRegistryEntry([unnamed], '')).toThrow(RegistryNotFoundError);
+    expect(() => resolveRegistryEntry([entries[0], unnamed], '')).toThrow(RegistryNotFoundError);
+    // Its path still names it, so it stays removable, and the miss offers
+    // that path: nothing can be typed to match the empty name.
+    expect(resolveRegistryEntry([unnamed], pathW)).toBe(unnamed);
+    try {
+      resolveRegistryEntry([entries[0], unnamed], 'nonexistent');
+    } catch (e) {
+      expect((e as RegistryNotFoundError).availableNames).toEqual(['app', pathW]);
+    }
+  });
+
+  it('an empty target is a miss when a registry row has no name at all', () => {
+    // The lenient reader returns such a row as it is. The miss reads every
+    // name to build its hint, and threw a TypeError on this one.
+    const nameless = { ...entries[0], name: undefined } as unknown as RegistryEntry;
+    const blank = { ...entries[1], name: undefined, path: undefined } as unknown as RegistryEntry;
+    expect(() => resolveRegistryEntry([nameless, blank, entries[2]], '')).toThrow(
+      RegistryNotFoundError,
+    );
+    try {
+      resolveRegistryEntry([nameless, blank, entries[2]], '');
+    } catch (e) {
+      // By its path when it has one, left out when it has neither.
+      expect((e as RegistryNotFoundError).availableNames).toEqual([pathA, 'website']);
+    }
+  });
 });
 
 // ─── canonicalizePath (#1003 review — @evander-wang / @magyargergo) ──
@@ -808,6 +2287,33 @@ describe('canonicalizePath (#1003)', () => {
   });
 });
 
+describe('cloneDirBelongsToEntry', () => {
+  it('returns true when the clone dir and entry.path canonicalize to the same dir', () => {
+    // Non-canonical spelling of a REAL path (same trick as the
+    // resolveRegistryEntry backward-compat test): raw concat keeps the
+    // strings unequal until canonicalizePath runs.
+    const realDir = process.cwd();
+    const nonCanonical = realDir + path.sep + '.';
+    expect(nonCanonical).not.toBe(realDir);
+    expect(cloneDirBelongsToEntry(nonCanonical, realDir)).toBe(true);
+  });
+
+  it('returns false when the entry.path lives elsewhere than the clone dir', () => {
+    // The delete-handler scenario: entry B is a local repo whose name
+    // collides with clone A's — its path must not claim A's clone dir.
+    const cloneDir = path.join(os.tmpdir(), 'gitnexus-clones', 'reels');
+    const entryPath = path.join(os.tmpdir(), 'local', 'reels');
+    expect(cloneDirBelongsToEntry(cloneDir, entryPath)).toBe(false);
+  });
+
+  it('compares nonexistent paths without throwing (realpath falls back to path.resolve)', () => {
+    // Neither side exists on disk — canonicalizePath must fall back to
+    // path.resolve on both, so equal strings still compare equal.
+    const ghost = path.join(os.tmpdir(), 'gnx-never-exists-____', 'clone-dir');
+    expect(cloneDirBelongsToEntry(ghost, ghost)).toBe(true);
+  });
+});
+
 describe('resolveRegistryEntry backward-compat with non-canonical stored paths (#1003)', () => {
   it('matches a stored entry even when the target was passed in canonical form', async () => {
     // Simulate the bug-producing scenario without depending on a real
@@ -847,9 +2353,8 @@ describe('resolveRegistryEntry backward-compat with non-canonical stored paths (
 // Guard rail against destroying more than the `.gitnexus/` subfolder.
 // `~/.gitnexus/registry.json` is user-writable plain text, so a
 // corrupted or hand-edited entry could put storagePath anywhere.
-// These tests use synthetic `RegistryEntry` fixtures (no disk I/O)
-// because the guard is a pure string check — it must not depend on
-// the paths existing.
+// Repository-local paths remain pure string checks. External slots require
+// metadata ownership proof before they may be recursively deleted.
 
 describe('assertSafeStoragePath (#1003)', () => {
   const prefix = process.platform === 'win32' ? 'D:\\' : '/tmp/';
@@ -861,61 +2366,76 @@ describe('assertSafeStoragePath (#1003)', () => {
     lastCommit: 'deadbee',
   };
 
-  it('accepts the canonical <repo>/.gitnexus storage path', () => {
+  it('accepts the canonical <repo>/.gitnexus storage path', async () => {
     const entry: RegistryEntry = {
       ...base,
       storagePath: path.join(repoPath, '.gitnexus'),
     };
-    expect(() => assertSafeStoragePath(entry)).not.toThrow();
+    await expect(assertSafeStoragePath(entry)).resolves.toBeUndefined();
   });
 
-  it('rejects when storagePath equals the repo path itself (would delete the code)', () => {
+  it('rejects when storagePath equals the repo path itself (would delete the code)', async () => {
     const entry: RegistryEntry = {
       ...base,
       storagePath: repoPath, // catastrophic: rm the working tree
     };
-    expect(() => assertSafeStoragePath(entry)).toThrow(UnsafeStoragePathError);
+    await expect(assertSafeStoragePath(entry)).rejects.toBeInstanceOf(UnsafeStoragePathError);
   });
 
-  it('rejects when storagePath is a parent of the repo path', () => {
+  it('rejects when storagePath is a parent of the repo path', async () => {
     const entry: RegistryEntry = {
       ...base,
       storagePath: path.dirname(repoPath), // also catastrophic
     };
-    expect(() => assertSafeStoragePath(entry)).toThrow(UnsafeStoragePathError);
+    await expect(assertSafeStoragePath(entry)).rejects.toBeInstanceOf(UnsafeStoragePathError);
   });
 
-  it('rejects when storagePath is empty (path.resolve falls back to cwd)', () => {
+  it('rejects when storagePath is empty (path.resolve falls back to cwd)', async () => {
     const entry: RegistryEntry = {
       ...base,
       storagePath: '', // path.resolve('') === process.cwd() — would rm cwd
     };
-    expect(() => assertSafeStoragePath(entry)).toThrow(UnsafeStoragePathError);
+    await expect(assertSafeStoragePath(entry)).rejects.toBeInstanceOf(UnsafeStoragePathError);
   });
 
-  it('rejects when storagePath points somewhere totally unrelated', () => {
+  it.each([null, 42])('rejects malformed storagePath %s with the safety error', async (value) => {
+    const entry = {
+      ...base,
+      storagePath: value,
+    } as unknown as RegistryEntry;
+
+    try {
+      await assertSafeStoragePath(entry);
+      expect.unreachable('expected malformed storagePath to be rejected');
+    } catch (error) {
+      expect(error).toBeInstanceOf(UnsafeStoragePathError);
+      expect((error as UnsafeStoragePathError).actualStoragePath).toBe(String(value));
+    }
+  });
+
+  it('rejects when storagePath points somewhere totally unrelated', async () => {
     const entry: RegistryEntry = {
       ...base,
       storagePath: `${prefix}some${path.sep}other${path.sep}place`,
     };
-    expect(() => assertSafeStoragePath(entry)).toThrow(UnsafeStoragePathError);
+    await expect(assertSafeStoragePath(entry)).rejects.toBeInstanceOf(UnsafeStoragePathError);
   });
 
-  it('rejects when storagePath is a sibling .gitnexus (right basename, wrong parent)', () => {
+  it('rejects when storagePath is a sibling .gitnexus (right basename, wrong parent)', async () => {
     const entry: RegistryEntry = {
       ...base,
       storagePath: path.join(`${prefix}different${path.sep}repo`, '.gitnexus'),
     };
-    expect(() => assertSafeStoragePath(entry)).toThrow(UnsafeStoragePathError);
+    await expect(assertSafeStoragePath(entry)).rejects.toBeInstanceOf(UnsafeStoragePathError);
   });
 
-  it('UnsafeStoragePathError carries the original entry + expected + actual paths', () => {
+  it('UnsafeStoragePathError carries the original entry + expected + actual paths', async () => {
     const entry: RegistryEntry = {
       ...base,
       storagePath: `${prefix}evil${path.sep}path`,
     };
     try {
-      assertSafeStoragePath(entry);
+      await assertSafeStoragePath(entry);
     } catch (e) {
       expect(e).toBeInstanceOf(UnsafeStoragePathError);
       const err = e as UnsafeStoragePathError;
@@ -930,14 +2450,56 @@ describe('assertSafeStoragePath (#1003)', () => {
     }
   });
 
-  it('Windows: storagePath match is case-insensitive to match register/unregister semantics', () => {
+  it('Windows: storagePath match is case-insensitive to match register/unregister semantics', async () => {
     if (process.platform !== 'win32') return;
     const entry: RegistryEntry = {
       ...base,
       storagePath: path.join(repoPath.toUpperCase(), '.GITNEXUS'),
     };
     // Should accept because Windows paths are case-insensitive.
-    expect(() => assertSafeStoragePath(entry)).not.toThrow();
+    await expect(assertSafeStoragePath(entry)).resolves.toBeUndefined();
+  });
+
+  it('accepts an external slot only when its metadata binds it to the registry entry', async () => {
+    const repo = await createTempDir('gitnexus-external-repo-');
+    const storage = await createTempDir('gitnexus-external-storage-');
+    const entry: RegistryEntry = {
+      ...base,
+      path: repo.dbPath,
+      storagePath: storage.dbPath,
+    };
+    try {
+      await saveMeta(storage.dbPath, {
+        repoPath: repo.dbPath,
+        storagePath: storage.dbPath,
+        lastCommit: 'deadbee',
+        indexedAt: new Date(0).toISOString(),
+      });
+      await expect(assertSafeStoragePath(entry)).resolves.toBeUndefined();
+    } finally {
+      await Promise.all([repo.cleanup(), storage.cleanup()]);
+    }
+  });
+
+  it('rejects an external slot whose metadata belongs to another checkout', async () => {
+    const repo = await createTempDir('gitnexus-external-repo-');
+    const storage = await createTempDir('gitnexus-external-storage-');
+    const entry: RegistryEntry = {
+      ...base,
+      path: repo.dbPath,
+      storagePath: storage.dbPath,
+    };
+    try {
+      await saveMeta(storage.dbPath, {
+        repoPath: path.join(repo.dbPath, 'other'),
+        storagePath: storage.dbPath,
+        lastCommit: 'deadbee',
+        indexedAt: new Date(0).toISOString(),
+      });
+      await expect(assertSafeStoragePath(entry)).rejects.toBeInstanceOf(UnsafeStoragePathError);
+    } finally {
+      await Promise.all([repo.cleanup(), storage.cleanup()]);
+    }
   });
 });
 
